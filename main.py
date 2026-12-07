@@ -1,0 +1,3338 @@
+import json
+import math
+import os
+import re
+import shutil
+import ssl
+import sys
+import uuid
+from pathlib import Path
+
+try:
+    import certifi
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
+    ssl._create_default_https_context = lambda: ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    ssl._create_default_https_context = ssl._create_unverified_context
+
+from PyQt5.QtCore import QPoint, QPointF, Qt, QTimer, QUrl
+from PyQt5.QtGui import QColor, QDesktopServices, QLinearGradient, QPainter, QPen, QPixmap, QPolygonF
+from PyQt5.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+from core.config import (
+    GAME_DIR,
+    SKINS_DIR,
+    get_system_ram_gb,
+    get_version_game_dir,
+    load_config,
+    make_offline_account,
+    save_config,
+)
+from core.dialog import DIALOG_STYLESHEET, StyledDialog
+from core.modrinth_installer import (
+    ModpackOrModInstallWorker,
+    ModrinthIconFetchWorker,
+    ModrinthProjectVersionsWorker,
+    ModrinthSearchWorker,
+)
+from core.mods_manager import (
+    add_mod_files_to_version,
+    delete_mod_file,
+    list_mods_for_version,
+    toggle_mod_state,
+)
+from core.ms_auth import MicrosoftLoginWorker, delete_ms_tokens
+from core.servers_reader import (
+    add_server_to_version,
+    get_servers_for_version,
+    remove_server_from_version,
+)
+from core.worker import (
+    GameLaunchWorker,
+    LoaderVersionsFetchWorker,
+    ModLoaderInstallWorker,
+    ServerStatusPingWorker,
+    SkinFetchWorker,
+    VersionFetchWorker,
+)
+
+STYLESHEET = """
+QMainWindow {
+    background-color: transparent;
+}
+QWidget#RootFrame {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 1,
+        stop: 0 #090d16,
+        stop: 0.55 #0e1422,
+        stop: 1 #0a111e
+    );
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 16px;
+    color: #f1f5f9;
+    font-family: "Segoe UI", "Inter", Arial, sans-serif;
+    font-size: 14px;
+}
+QWidget#RootFrame[maximized="true"] {
+    border-radius: 0px;
+    border: none;
+}
+QWidget#Page, QStackedWidget, QScrollArea, QWidget#ScrollContent {
+    background-color: transparent;
+    border: none;
+}
+QLabel, QCheckBox {
+    background-color: transparent;
+    color: #e2e8f0;
+}
+QLabel#Hint {
+    color: #7c8ba1;
+    font-size: 12px;
+}
+QLabel#SectionTitle {
+    font-size: 24px;
+    font-weight: 800;
+    color: #ffffff;
+    letter-spacing: 0.3px;
+}
+
+/* Кастомний верхній заголовок */
+QFrame#TitleBar {
+    background-color: rgba(8, 11, 18, 0.65);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    border-top-left-radius: 16px;
+    border-top-right-radius: 16px;
+}
+QFrame#TitleBar[maximized="true"] {
+    border-top-left-radius: 0px;
+    border-top-right-radius: 0px;
+}
+QPushButton#WinCtrlBtn {
+    background-color: transparent;
+    color: #94a3b8;
+    border: none;
+    border-radius: 7px;
+    font-size: 14px;
+    font-weight: bold;
+    padding: 4px 11px;
+}
+QPushButton#WinCtrlBtn:hover {
+    background-color: rgba(255, 255, 255, 0.1);
+    color: #ffffff;
+}
+QPushButton#WinCloseBtn {
+    background-color: transparent;
+    color: #94a3b8;
+    border: none;
+    border-radius: 7px;
+    font-size: 14px;
+    font-weight: bold;
+    padding: 4px 11px;
+}
+QPushButton#WinCloseBtn:hover {
+    background-color: #ef4444;
+    color: #ffffff;
+}
+
+/* Ліве навігаційне меню */
+QFrame#Sidebar {
+    background-color: rgba(10, 14, 23, 0.78);
+    border-right: 1px solid rgba(255, 255, 255, 0.06);
+    border-bottom-left-radius: 16px;
+}
+QFrame#Sidebar[maximized="true"] {
+    border-bottom-left-radius: 0px;
+}
+QPushButton#NavBtn {
+    background-color: transparent;
+    color: #8b9bb4;
+    text-align: left;
+    padding: 13px 16px;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    font-weight: 600;
+    font-size: 14px;
+}
+QPushButton#NavBtn:hover {
+    background-color: rgba(56, 189, 248, 0.08);
+    color: #ffffff;
+}
+QPushButton#NavBtn[active="true"] {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 rgba(14, 165, 233, 0.25),
+        stop: 1 rgba(14, 165, 233, 0.05)
+    );
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+/* Вкладки всередині сторінки */
+QPushButton#SubTabBtn {
+    background-color: rgba(15, 23, 42, 0.75);
+    color: #94a3b8;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 10px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 700;
+}
+QPushButton#SubTabBtn:hover {
+    color: #ffffff;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+}
+QPushButton#SubTabBtn[active="true"] {
+    background-color: rgba(14, 165, 233, 0.22);
+    color: #38bdf8;
+    border: 1px solid #38bdf8;
+}
+
+/* Скляні картки */
+QFrame#GlassCard {
+    background-color: rgba(20, 27, 42, 0.75);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 16px;
+}
+QFrame#AccountRow {
+    background-color: rgba(11, 16, 26, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+}
+QFrame#AccountRow[selected="true"] {
+    background-color: rgba(14, 165, 233, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+}
+QFrame#HeroBanner {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 rgba(14, 165, 233, 0.22),
+        stop: 0.6 rgba(16, 185, 129, 0.14),
+        stop: 1 rgba(20, 27, 42, 0.8)
+    );
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: 16px;
+}
+QFrame#SkinStage {
+    background-color: qradialgradient(
+        cx: 0.5, cy: 0.40, radius: 0.65,
+        fx: 0.5, fy: 0.40,
+        stop: 0 rgba(56, 189, 248, 0.22),
+        stop: 0.55 rgba(17, 24, 39, 0.85),
+        stop: 1 rgba(12, 17, 28, 0.95)
+    );
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 18px;
+}
+
+/* Поля вводу, селектори та SpinBox */
+QLineEdit, QComboBox, QSpinBox {
+    background-color: rgba(9, 13, 22, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 10px;
+    padding: 8px 13px;
+    color: #f8fafc;
+    font-size: 13px;
+    font-weight: 500;
+}
+QLineEdit:hover, QComboBox:hover, QSpinBox:hover {
+    border: 1px solid rgba(56, 189, 248, 0.5);
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
+    border: 1px solid #38bdf8;
+    background-color: rgba(12, 18, 30, 0.95);
+}
+QComboBox:disabled {
+    color: #64748b;
+    border: 1px solid rgba(148, 163, 184, 0.12);
+}
+QComboBox::drop-down {
+    border: none;
+    width: 30px;
+}
+QComboBox QAbstractItemView {
+    background-color: #0f1624;
+    border: 1px solid #38bdf8;
+    selection-background-color: #0284c7;
+    color: #f8fafc;
+    padding: 4px;
+}
+
+/* Чекбокси */
+QCheckBox {
+    spacing: 8px;
+    font-size: 13px;
+}
+QCheckBox::indicator {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background-color: rgba(9, 13, 22, 0.85);
+}
+QCheckBox::indicator:checked {
+    background-color: #0ea5e9;
+    border: 1px solid #38bdf8;
+}
+
+/* Кнопки */
+QPushButton#SecondaryBtn {
+    background-color: rgba(30, 41, 59, 0.65);
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 10px;
+    padding: 8px 13px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#SecondaryBtn:hover {
+    background-color: rgba(56, 189, 248, 0.16);
+    color: #ffffff;
+    border: 1px solid rgba(56, 189, 248, 0.5);
+}
+QPushButton#SecondaryBtn:disabled {
+    color: #475569;
+    border: 1px solid rgba(148, 163, 184, 0.1);
+}
+QPushButton#DangerBtn {
+    background-color: rgba(239, 68, 68, 0.14);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    border-radius: 8px;
+    padding: 7px 11px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#DangerBtn:hover {
+    background-color: #ef4444;
+    color: #ffffff;
+}
+QPushButton#InstallBtn {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #0284c7,
+        stop: 1 #2563eb
+    );
+    color: #ffffff;
+    border: none;
+    border-radius: 10px;
+    padding: 9px 15px;
+    font-size: 12px;
+    font-weight: bold;
+}
+QPushButton#InstallBtn:hover {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #0ea5e9,
+        stop: 1 #3b82f6
+    );
+}
+QPushButton#InstallBtn:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+}
+
+QPushButton#MsLoginBtn {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #059669,
+        stop: 1 #0284c7
+    );
+    color: #ffffff;
+    border: 1px solid rgba(52, 211, 153, 0.45);
+    border-radius: 10px;
+    padding: 9px 16px;
+    font-size: 13px;
+    font-weight: 700;
+}
+QPushButton#MsLoginBtn:hover {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #10b981,
+        stop: 1 #0ea5e9
+    );
+}
+QPushButton#MsLoginBtn:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+    border: 1px solid #334155;
+}
+
+/* Головна кнопка ГРАТИ */
+QPushButton#PlayBtn {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 1,
+        stop: 0 #10b981,
+        stop: 0.55 #059669,
+        stop: 1 #0ea5e9
+    );
+    color: #ffffff;
+    font-size: 17px;
+    font-weight: 800;
+    border: 1px solid rgba(52, 211, 153, 0.55);
+    border-radius: 16px;
+    padding: 16px 22px;
+    letter-spacing: 1px;
+}
+QPushButton#PlayBtn:hover {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 1,
+        stop: 0 #34d399,
+        stop: 0.55 #10b981,
+        stop: 1 #38bdf8
+    );
+}
+
+/* Кнопка ЗУПИНИТИ під час роботи гри */
+QPushButton#StopBtn {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 1,
+        stop: 0 #ef4444,
+        stop: 0.55 #dc2626,
+        stop: 1 #b91c1c
+    );
+    color: #ffffff;
+    font-size: 17px;
+    font-weight: 800;
+    border: 1px solid rgba(252, 165, 165, 0.55);
+    border-radius: 16px;
+    padding: 16px 22px;
+    letter-spacing: 1px;
+}
+QPushButton#StopBtn:hover {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 1,
+        stop: 0 #f87171,
+        stop: 0.55 #ef4444,
+        stop: 1 #dc2626
+    );
+}
+
+/* Прогрес-бар */
+QProgressBar {
+    background-color: rgba(9, 13, 22, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    height: 10px;
+}
+QProgressBar::chunk {
+    background-color: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #10b981,
+        stop: 1 #38bdf8
+    );
+    border-radius: 5px;
+}
+
+/* Повзунок RAM */
+QSlider::groove:horizontal {
+    height: 6px;
+    background: rgba(9, 13, 22, 0.9);
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0ea5e9, stop:1 #10b981);
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #38bdf8;
+    border: 2px solid #ffffff;
+    width: 16px;
+    height: 16px;
+    margin: -6px 0;
+    border-radius: 9px;
+}
+"""
+
+
+def import_skin_to_storage(source_path: str) -> str:
+    src = Path(source_path)
+    if not src.exists():
+        return ""
+    SKINS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = SKINS_DIR / f"skin_{uuid.uuid4().hex[:10]}.png"
+    shutil.copy2(src, dest)
+    return str(dest)
+
+
+def detect_profile_mc_and_loader(ver_id: str, alias: str = "") -> tuple[str, str]:
+    """Визначає точну версію Minecraft та ядро (fabric / forge / neoforge / quilt / vanilla) для збірки."""
+    v_low = ver_id.lower()
+    meta_path = GAME_DIR / "versions" / ver_id / f"{ver_id}.json"
+    mc_ver = ""
+    loader = "vanilla"
+
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            mc_ver = (meta.get("inheritsFrom") or meta.get("clientVersion") or "").strip()
+
+            main_cls = (meta.get("mainClass") or "").lower()
+            lib_names = " ".join(
+                (lib.get("name") or "").lower() for lib in meta.get("libraries", [])
+            )
+
+            if "neoforge" in lib_names or "neoforged" in lib_names or "neoforge" in main_cls:
+                loader = "neoforge"
+            elif "fabric" in main_cls or "net.fabricmc" in lib_names:
+                loader = "fabric"
+            elif "quilt" in main_cls or "org.quiltmc" in lib_names:
+                loader = "quilt"
+            elif (
+                "forge" in main_cls
+                or "net.minecraftforge" in lib_names
+                or "cpw.mods" in main_cls
+            ):
+                loader = "forge"
+
+            if not mc_ver:
+                game_args = [
+                    str(arg)
+                    for arg in meta.get("arguments", {}).get("game", [])
+                    if isinstance(arg, str)
+                ]
+                for idx, arg in enumerate(game_args):
+                    if arg in ("--fml.mcVersion", "--mcVersion") and idx + 1 < len(game_args):
+                        mc_ver = game_args[idx + 1].strip()
+                        break
+
+            if not mc_ver:
+                m_lib = re.search(
+                    r"(?:intermediary|mappings|forge|neoforge|client)[-:](1\.\d+(?:\.\d+)?)",
+                    lib_names,
+                )
+                if m_lib:
+                    mc_ver = m_lib.group(1)
+
+            if not mc_ver and loader == "vanilla" and meta.get("type") in ("release", "snapshot"):
+                mc_ver = (meta.get("id") or "").strip()
+
+        except Exception:
+            pass
+
+    if loader == "vanilla":
+        combined_low = f"{v_low} {alias.lower()}"
+        if "neoforge" in combined_low:
+            loader = "neoforge"
+        elif "fabric" in combined_low:
+            loader = "fabric"
+        elif "quilt" in combined_low:
+            loader = "quilt"
+        elif "forge" in combined_low:
+            loader = "forge"
+
+    if not mc_ver:
+        m = re.search(r"(1\.\d+(?:\.\d+)?)", f"{ver_id} {alias}")
+        if m:
+            mc_ver = m.group(1)
+
+    return mc_ver, loader
+
+
+class InstallProjectDialog(QDialog):
+    """Модальне вікно вибору версії збірки/мода з Modrinth та автовибором сумісного ядра."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        project_hit: dict,
+        project_type: str,
+        installed_versions: set,
+        version_aliases: dict,
+        active_version: str,
+        filter_mc_ver: str = "",
+        filter_loader: str = "",
+    ):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(True)
+        self.setMinimumWidth(540)
+        self.setStyleSheet(DIALOG_STYLESHEET)
+
+        self.project_hit = project_hit
+        self.project_type = project_type
+        self.installed_versions = sorted(installed_versions, reverse=True)
+        self.version_aliases = version_aliases
+        self.active_version = active_version
+        self.versions_data = []
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+
+        box = QFrame()
+        box.setObjectName("DialogBox")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(28)
+        shadow.setXOffset(0)
+        shadow.setYOffset(6)
+        shadow.setColor(QColor(0, 0, 0, 175))
+        box.setGraphicsEffect(shadow)
+        outer.addWidget(box)
+
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(10)
+
+        kind_text = "Встановити цілу збірку" if project_type == "modpack" else "Встановити окремий мод"
+        title_lbl = QLabel(f"{kind_text}: {project_hit.get('title', 'Проєкт')}")
+        title_lbl.setObjectName("DialogTitle")
+        title_lbl.setWordWrap(True)
+        layout.addWidget(title_lbl)
+
+        desc_lbl = QLabel(project_hit.get("description", ""))
+        desc_lbl.setObjectName("DialogMessage")
+        desc_lbl.setWordWrap(True)
+        layout.addWidget(desc_lbl)
+
+        ver_lbl = QLabel("1. Обери реліз (версію гри та ядро для мода):")
+        ver_lbl.setStyleSheet("color: #38bdf8; font-size: 12px; font-weight: 700;")
+        layout.addWidget(ver_lbl)
+
+        self.release_combo = QComboBox()
+        self.release_combo.addItem("Завантаження списку версій з Modrinth...")
+        self.release_combo.setStyleSheet(
+            "background-color: #090d16; border: 1px solid #38bdf8; border-radius: 9px; "
+            "padding: 8px 12px; color: #ffffff; font-size: 12px;"
+        )
+        self.release_combo.currentIndexChanged.connect(self._on_release_changed)
+        layout.addWidget(self.release_combo)
+
+        self.target_combo = None
+        self.auto_core_hint = None
+
+        if project_type == "mod":
+            tgt_lbl = QLabel("2. Куди встановити (підбирається автоматично під ядро мода):")
+            tgt_lbl.setStyleSheet("color: #38bdf8; font-size: 12px; font-weight: 700; margin-top: 4px;")
+            layout.addWidget(tgt_lbl)
+
+            self.target_combo = QComboBox()
+            self.target_combo.setStyleSheet(
+                "background-color: #090d16; border: 1px solid #334155; border-radius: 9px; "
+                "padding: 8px 12px; color: #ffffff; font-size: 12px;"
+            )
+            self.target_combo.addItem("✨ Створити нову збірку автоматично", userData="")
+
+            for v_id in self.installed_versions:
+                alias = self.version_aliases.get(v_id, "").strip()
+                disp = f"{alias} ({v_id})" if alias else v_id
+                self.target_combo.addItem(f"У збірку: {disp}", userData=v_id)
+
+            layout.addWidget(self.target_combo)
+
+            self.auto_core_hint = QLabel("")
+            self.auto_core_hint.setStyleSheet("color: #10b981; font-size: 12px; font-weight: 600;")
+            self.auto_core_hint.setWordWrap(True)
+            layout.addWidget(self.auto_core_hint)
+        else:
+            note_lbl = QLabel(
+                "Лаунчер автоматично встановить потрібну версію Minecraft, ядро (Fabric/Forge), "
+                "усі моди зі збірки та конфіги в окрему ізольовану збірку."
+            )
+            note_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; padding-top: 4px;")
+            note_lbl.setWordWrap(True)
+            layout.addWidget(note_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        cancel_btn = QPushButton("Скасувати")
+        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            "background-color: #1e293b; color: #cbd5e1; border: 1px solid #334155; "
+            "border-radius: 9px; padding: 8px 18px; font-weight: 600;"
+        )
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        self.install_btn = QPushButton("Встановити")
+        self.install_btn.setObjectName("DialogOkBtn")
+        self.install_btn.setEnabled(False)
+        self.install_btn.setCursor(Qt.PointingHandCursor)
+        self.install_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.install_btn)
+
+        layout.addLayout(btn_row)
+
+        self.ver_worker = ModrinthProjectVersionsWorker(
+            project_id=project_hit.get("project_id", ""),
+            mc_version=filter_mc_ver,
+            loader=filter_loader,
+        )
+        self.ver_worker.versions_ready.connect(self._on_versions_loaded)
+        self.ver_worker.start()
+
+    @staticmethod
+    def _is_loader_compatible(profile_loader: str, mod_loaders: list[str]) -> bool:
+        if profile_loader in mod_loaders:
+            return True
+        if profile_loader == "quilt" and "fabric" in mod_loaders:
+            return True
+        return False
+
+    def _on_versions_loaded(self, project_id: str, versions: list, err: str):
+        self.release_combo.blockSignals(True)
+        self.release_combo.clear()
+        if err or not versions:
+            self.release_combo.addItem(err or "Підходящих файлів не знайдено (спробуй змінити фільтр версії)")
+            self.release_combo.blockSignals(False)
+            return
+
+        self.versions_data = versions
+        active_alias = self.version_aliases.get(self.active_version, "")
+        act_mc, act_loader = detect_profile_mc_and_loader(self.active_version, active_alias)
+
+        best_release_idx = 0
+        for idx, v in enumerate(versions[:40]):
+            v_num = v.get("version_number", "release")
+            g_vers = v.get("game_versions", [])
+            loaders_low = [l.lower() for l in v.get("loaders", [])]
+            loaders_disp = ", ".join([l.capitalize() for l in v.get("loaders", [])])
+            label = f"{v_num}   |   MC: {', '.join(g_vers[:3])}   |   Ядро: {loaders_disp}"
+            self.release_combo.addItem(label, userData=v)
+
+            if (
+                best_release_idx == 0
+                and act_mc
+                and act_mc in g_vers
+                and self._is_loader_compatible(act_loader, loaders_low)
+            ):
+                best_release_idx = idx
+
+        self.release_combo.setCurrentIndex(best_release_idx)
+        self.release_combo.blockSignals(False)
+        self.install_btn.setEnabled(True)
+        self._on_release_changed(best_release_idx)
+
+    def _on_release_changed(self, idx: int):
+        if self.project_type != "mod" or self.target_combo is None:
+            return
+
+        ver_obj = self.release_combo.itemData(idx)
+        if not ver_obj:
+            return
+
+        mod_game_vers = ver_obj.get("game_versions", [])
+        mod_loaders = [l.lower() for l in ver_obj.get("loaders", [])]
+
+        target_mc = mod_game_vers[0] if mod_game_vers else "1.20.4"
+        if "fabric" in mod_loaders:
+            target_loader = "Fabric"
+        elif "forge" in mod_loaders:
+            target_loader = "Forge"
+        elif "neoforge" in mod_loaders:
+            target_loader = "NeoForge"
+        elif "quilt" in mod_loaders:
+            target_loader = "Fabric"
+        else:
+            target_loader = "Fabric"
+
+        self.target_combo.setItemText(
+            0, f"✨ Створити нову збірку автоматично ({target_loader} {target_mc})"
+        )
+
+        ordered_candidates = []
+        if self.active_version in self.installed_versions:
+            ordered_candidates.append(self.active_version)
+        for v_id in self.installed_versions:
+            if v_id not in ordered_candidates:
+                ordered_candidates.append(v_id)
+
+        matched_ver_id = ""
+        for v_id in ordered_candidates:
+            alias = self.version_aliases.get(v_id, "")
+            prof_mc, prof_loader = detect_profile_mc_and_loader(v_id, alias)
+            if prof_mc in mod_game_vers and self._is_loader_compatible(prof_loader, mod_loaders):
+                matched_ver_id = v_id
+                break
+
+        if matched_ver_id:
+            combo_idx = self.target_combo.findData(matched_ver_id)
+            if combo_idx >= 0:
+                self.target_combo.setCurrentIndex(combo_idx)
+            disp = self.version_aliases.get(matched_ver_id, "") or matched_ver_id
+            if self.auto_core_hint:
+                self.auto_core_hint.setText(
+                    f"✓ Автоматично обрано сумісну збірку «{disp}» (ядро підходить під цей мод)."
+                )
+        else:
+            self.target_combo.setCurrentIndex(0)
+            if self.auto_core_hint:
+                self.auto_core_hint.setText(
+                    f"⚡ Підходящої збірки не знайдено — лаунчер сам встановить ядро {target_loader} {target_mc} і додасть туди мод."
+                )
+
+    def get_selected_version_obj(self) -> dict | None:
+        return self.release_combo.currentData()
+
+    def get_target_version_id(self) -> str:
+        if self.target_combo is None:
+            return ""
+        return self.target_combo.currentData() or ""
+
+
+class SignalBarsWidget(QWidget):
+    """Індикатор потужності зв'язку (5 смужок як у Minecraft)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(26, 18)
+        self._state = "checking"
+        self._bars = 0
+
+    def set_checking(self):
+        self._state = "checking"
+        self._bars = 0
+        self.update()
+
+    def set_offline(self):
+        self._state = "offline"
+        self._bars = 0
+        self.update()
+
+    def set_ping_ms(self, ping_ms: int):
+        self._state = "online"
+        if ping_ms < 65:
+            self._bars = 5
+        elif ping_ms < 120:
+            self._bars = 4
+        elif ping_ms < 200:
+            self._bars = 3
+        elif ping_ms < 350:
+            self._bars = 2
+        else:
+            self._bars = 1
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+
+        bar_w = 3
+        gap = 2
+        heights = [5, 8, 11, 14, 17]
+
+        if self._state == "online":
+            if self._bars >= 4:
+                active_color = QColor("#10b981")
+            elif self._bars >= 2:
+                active_color = QColor("#f59e0b")
+            else:
+                active_color = QColor("#ef4444")
+        else:
+            active_color = QColor("#334155")
+
+        inactive_color = QColor("#1e293b")
+
+        for i in range(5):
+            x = i * (bar_w + gap) + 1
+            h = heights[i]
+            y = self.height() - h
+            color = active_color if (self._state == "online" and i < self._bars) else inactive_color
+            painter.fillRect(x, y, bar_w, h, color)
+
+        if self._state == "offline":
+            pen = QPen(QColor("#ef4444"), 1.6)
+            painter.setPen(pen)
+            painter.drawLine(3, 3, self.width() - 3, self.height() - 3)
+            painter.drawLine(self.width() - 3, 3, 3, self.height() - 3)
+
+
+class AddServerDialog(QDialog):
+    """Темне модальне вікно для додавання нового сервера у servers.dat."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(True)
+        self.setMinimumWidth(440)
+        self.setStyleSheet(DIALOG_STYLESHEET)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+
+        box = QFrame()
+        box.setObjectName("DialogBox")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(28)
+        shadow.setXOffset(0)
+        shadow.setYOffset(6)
+        shadow.setColor(QColor(0, 0, 0, 175))
+        box.setGraphicsEffect(shadow)
+        outer.addWidget(box)
+
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(10)
+
+        title_lbl = QLabel("Додати сервер Minecraft")
+        title_lbl.setObjectName("DialogTitle")
+        layout.addWidget(title_lbl)
+
+        sub_lbl = QLabel("Сервер збережеться у файл servers.dat обраної збірки та одразу з'явиться в грі.")
+        sub_lbl.setObjectName("DialogMessage")
+        sub_lbl.setWordWrap(True)
+        layout.addWidget(sub_lbl)
+
+        name_lbl = QLabel("Назва сервера:")
+        name_lbl.setStyleSheet("color: #cbd5e1; font-size: 12px; font-weight: 600;")
+        layout.addWidget(name_lbl)
+
+        self.name_input = QLineEdit("Сервер Minecraft")
+        self.name_input.setPlaceholderText("Наприклад: SunFlower Vanilla+")
+        self.name_input.setStyleSheet(
+            "background-color: #090d16; border: 1px solid #334155; border-radius: 9px; "
+            "padding: 8px 12px; color: #ffffff; font-size: 13px;"
+        )
+        layout.addWidget(self.name_input)
+
+        ip_lbl = QLabel("Адреса сервера (IP або домен):")
+        ip_lbl.setStyleSheet("color: #cbd5e1; font-size: 12px; font-weight: 600;")
+        layout.addWidget(ip_lbl)
+
+        self.ip_input = QLineEdit()
+        self.ip_input.setPlaceholderText("Наприклад: play.sunflower.in.ua або 127.0.0.1:25565")
+        self.ip_input.setStyleSheet(
+            "background-color: #090d16; border: 1px solid #38bdf8; border-radius: 9px; "
+            "padding: 8px 12px; color: #ffffff; font-size: 13px;"
+        )
+        self.ip_input.returnPressed.connect(self.accept)
+        layout.addWidget(self.ip_input)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        cancel_btn = QPushButton("Скасувати")
+        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            "background-color: #1e293b; color: #cbd5e1; border: 1px solid #334155; "
+            "border-radius: 9px; padding: 8px 18px; font-weight: 600;"
+        )
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        ok_btn = QPushButton("Додати")
+        ok_btn.setObjectName("DialogOkBtn")
+        ok_btn.setCursor(Qt.PointingHandCursor)
+        ok_btn.clicked.connect(self.accept)
+        btn_row.addWidget(ok_btn)
+
+        layout.addLayout(btn_row)
+
+
+class EngineAnimationWidget(QWidget):
+    """Анімоване 3D-ядро графічного рушія."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(160, 160)
+        self._angle = 0.0
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(16)
+
+    def _tick(self):
+        self._angle = (self._angle + 0.045) % (2 * math.pi)
+        self.update()
+
+    def stop_animation(self):
+        self._timer.stop()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        pulse = 0.5 + 0.5 * math.sin(self._angle * 2.0)
+
+        glow_pen = QPen(QColor(56, 189, 248, int(45 + 45 * pulse)), 2.0)
+        painter.setPen(glow_pen)
+        painter.setBrush(Qt.NoBrush)
+        r_outer = 64 + 4 * pulse
+        painter.drawEllipse(QPointF(cx, cy), r_outer, r_outer)
+
+        start_deg = int(math.degrees(self._angle) * 16)
+        arc_pen = QPen(QColor("#38bdf8"), 3.0, Qt.SolidLine, Qt.RoundCap)
+        painter.setPen(arc_pen)
+        painter.drawArc(int(cx - 56), int(cy - 56), 112, 112, start_deg, 110 * 16)
+
+        arc_pen2 = QPen(QColor("#10b981"), 3.0, Qt.SolidLine, Qt.RoundCap)
+        painter.setPen(arc_pen2)
+        painter.drawArc(int(cx - 56), int(cy - 56), 112, 112, start_deg + 180 * 16, 110 * 16)
+
+        size = 24.0
+        vertices = [
+            (-size, -size, -size),
+            (size, -size, -size),
+            (size, size, -size),
+            (-size, size, -size),
+            (-size, -size, size),
+            (size, -size, size),
+            (size, size, size),
+            (-size, size, size),
+        ]
+        edges = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ]
+
+        ay = self._angle
+        ax = 0.55 + 0.25 * math.sin(self._angle)
+        projected = []
+        for x, y, z in vertices:
+            x1 = x * math.cos(ay) + z * math.sin(ay)
+            z1 = -x * math.sin(ay) + z * math.cos(ay)
+            y2 = y * math.cos(ax) - z1 * math.sin(ax)
+            z2 = y * math.sin(ax) + z1 * math.cos(ax)
+            factor = 140.0 / (140.0 + z2)
+            projected.append(QPointF(cx + x1 * factor, cy + y2 * factor))
+
+        face_poly = QPolygonF([projected[4], projected[5], projected[6], projected[7]])
+        grad = QLinearGradient(cx - 25, cy - 25, cx + 25, cy + 25)
+        grad.setColorAt(0.0, QColor(16, 185, 129, 85))
+        grad.setColorAt(1.0, QColor(14, 165, 233, 85))
+        painter.setBrush(grad)
+        painter.setPen(Qt.NoPen)
+        painter.drawPolygon(face_poly)
+
+        edge_pen = QPen(QColor("#e0f2fe"), 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(edge_pen)
+        for i, j in edges:
+            painter.drawLine(projected[i], projected[j])
+
+
+class EngineSplashWindow(QDialog):
+    """Окреме сплеш-вікно завантаження графічного рушія під час запуску Minecraft."""
+
+    def __init__(self, parent: QWidget, version_label: str):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(440, 320)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+
+        card = QFrame()
+        card.setStyleSheet(
+            """
+            QFrame {
+                background-color: qlineargradient(
+                    x1: 0, y1: 0, x2: 1, y2: 1,
+                    stop: 0 #080c15,
+                    stop: 0.5 #0d1526,
+                    stop: 1 #09111e
+                );
+                border: 1px solid rgba(56, 189, 248, 0.45);
+                border-radius: 18px;
+            }
+            """
+        )
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(30)
+        shadow.setXOffset(0)
+        shadow.setYOffset(6)
+        shadow.setColor(QColor(0, 0, 0, 190))
+        card.setGraphicsEffect(shadow)
+        outer.addWidget(card)
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(24, 18, 24, 20)
+        layout.setSpacing(8)
+
+        badge = QLabel("ЗАПУСК ГРАФІЧНОГО РУШІЯ")
+        badge.setAlignment(Qt.AlignCenter)
+        badge.setStyleSheet("font-size: 11px; font-weight: 800; color: #38bdf8; letter-spacing: 1.6px; border: none;")
+        layout.addWidget(badge)
+
+        ver_lbl = QLabel(version_label)
+        ver_lbl.setAlignment(Qt.AlignCenter)
+        ver_lbl.setStyleSheet("font-size: 15px; font-weight: 800; color: #ffffff; border: none;")
+        layout.addWidget(ver_lbl)
+
+        anim_row = QHBoxLayout()
+        anim_row.addStretch()
+        self.anim_widget = EngineAnimationWidget(self)
+        anim_row.addWidget(self.anim_widget)
+        anim_row.addStretch()
+        layout.addLayout(anim_row)
+
+        self.status_lbl = QLabel("Підготовка JVM та OpenGL / LWJGL...")
+        self.status_lbl.setAlignment(Qt.AlignCenter)
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("font-size: 12px; color: #cbd5e1; border: none;")
+        layout.addWidget(self.status_lbl)
+
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 0)
+        self.pbar.setTextVisible(False)
+        self.pbar.setFixedHeight(8)
+        self.pbar.setStyleSheet(
+            """
+            QProgressBar {
+                background-color: #090d16;
+                border: 1px solid rgba(56, 189, 248, 0.25);
+                border-radius: 4px;
+            }
+            QProgressBar::chunk {
+                background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10b981, stop:1 #38bdf8);
+                border-radius: 4px;
+            }
+            """
+        )
+        layout.addWidget(self.pbar)
+
+    def update_status(self, text: str):
+        self.status_lbl.setText(text)
+
+    def update_progress(self, value: int, maximum: int):
+        if maximum > 0 and value > 0:
+            self.pbar.setRange(0, maximum)
+            self.pbar.setValue(value)
+
+    def closeEvent(self, event):
+        self.anim_widget.stop_animation()
+        super().closeEvent(event)
+
+
+class VersionInputDialog(QDialog):
+    """Темне модальне вікно для перейменування версії або підтвердження дії."""
+
+    def __init__(self, parent: QWidget, title: str, subtitle: str, current_text: str = "", confirm_only: bool = False):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(True)
+        self.setMinimumWidth(440)
+        self.setStyleSheet(DIALOG_STYLESHEET)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 12)
+
+        box = QFrame()
+        box.setObjectName("DialogBox")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(28)
+        shadow.setXOffset(0)
+        shadow.setYOffset(6)
+        shadow.setColor(QColor(0, 0, 0, 175))
+        box.setGraphicsEffect(shadow)
+        outer.addWidget(box)
+
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+
+        title_lbl = QLabel(title)
+        title_lbl.setObjectName("DialogTitle")
+        layout.addWidget(title_lbl)
+
+        sub_lbl = QLabel(subtitle)
+        sub_lbl.setObjectName("DialogMessage")
+        sub_lbl.setWordWrap(True)
+        layout.addWidget(sub_lbl)
+
+        self.input_field = None
+        if not confirm_only:
+            self.input_field = QLineEdit(current_text)
+            self.input_field.setPlaceholderText("Наприклад: Збірка з шейдерами 1.20.4...")
+            self.input_field.setStyleSheet(
+                "background-color: #090d16; border: 1px solid #38bdf8; border-radius: 9px; "
+                "padding: 9px 12px; color: #ffffff; font-size: 13px;"
+            )
+            self.input_field.returnPressed.connect(self.accept)
+            layout.addWidget(self.input_field)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        cancel_btn = QPushButton("Скасувати")
+        cancel_btn.setCursor(Qt.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            "background-color: #1e293b; color: #cbd5e1; border: 1px solid #334155; "
+            "border-radius: 9px; padding: 8px 18px; font-weight: 600;"
+        )
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        ok_btn = QPushButton("Видалити" if confirm_only else "Зберегти")
+        ok_btn.setCursor(Qt.PointingHandCursor)
+        if confirm_only:
+            ok_btn.setStyleSheet(
+                "background-color: #ef4444; color: #ffffff; border: none; "
+                "border-radius: 9px; padding: 8px 20px; font-weight: 700;"
+            )
+        else:
+            ok_btn.setObjectName("DialogOkBtn")
+        ok_btn.clicked.connect(self.accept)
+        btn_row.addWidget(ok_btn)
+
+        layout.addLayout(btn_row)
+
+
+class LauncherWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Minecraft Launcher")
+        self.resize(1120, 680)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+
+        self._drag_pos = QPoint()
+        self._is_maximized = False
+        self.config = load_config()
+        self.config.setdefault("version_aliases", {})
+        self.launch_worker = None
+        self.splash_window = None
+        self._is_game_running = False
+        self.skin_worker = None
+        self.loader_worker = None
+        self.loader_versions_worker = None
+        self.server_ping_worker = None
+        self.modrinth_search_worker = None
+        self.modrinth_install_worker = None
+        self.modrinth_icon_worker = None
+        self.ms_login_worker = None
+        self._catalog_icon_labels = {}
+        self._icon_bytes_cache = {}
+        self._server_row_widgets = {}
+        self.all_versions_cache = []
+        self.installed_versions = set()
+        self._new_account_skin_path = ""
+        self._catalog_mode = "modpack"
+
+        self._init_ui()
+        self._sync_accounts_ui()
+        self._load_versions()
+        self._refresh_skin_preview()
+        self._refresh_servers_list()
+        self._fetch_loader_builds_for_mc(self.loader_mc_version_combo.currentText())
+        self._search_modrinth_catalog()
+
+    @staticmethod
+    def _get_initial(name: str) -> str:
+        clean = name.strip()
+        return clean[0].upper() if clean else "P"
+
+    def _add_glow(self, widget: QWidget, color_hex: str = "#0ea5e9", blur: int = 28):
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(blur)
+        shadow.setXOffset(0)
+        shadow.setYOffset(4)
+        c = QColor(color_hex)
+        c.setAlpha(95)
+        shadow.setColor(c)
+        widget.setGraphicsEffect(shadow)
+
+    def _init_ui(self):
+        self.outer_shell = QWidget()
+        self.outer_shell_layout = QVBoxLayout(self.outer_shell)
+        self.outer_shell_layout.setContentsMargins(10, 10, 10, 10)
+        self.setCentralWidget(self.outer_shell)
+
+        self.root_frame = QFrame()
+        self.root_frame.setObjectName("RootFrame")
+        self.outer_shell_layout.addWidget(self.root_frame)
+
+        main_vbox = QVBoxLayout(self.root_frame)
+        main_vbox.setContentsMargins(0, 0, 0, 0)
+        main_vbox.setSpacing(0)
+
+        # === КАСТОМНИЙ ВЕРХНІЙ ЗАГОЛОВОК ===
+        self.title_bar = QFrame()
+        self.title_bar.setObjectName("TitleBar")
+        self.title_bar.setFixedHeight(44)
+        tb_layout = QHBoxLayout(self.title_bar)
+        tb_layout.setContentsMargins(18, 0, 12, 0)
+
+        app_badge = QLabel("◆  MINECRAFT LAUNCHER")
+        app_badge.setStyleSheet("font-size: 12px; font-weight: 800; color: #38bdf8; letter-spacing: 1.5px;")
+        tb_layout.addWidget(app_badge)
+        tb_layout.addStretch()
+
+        min_btn = QPushButton("—")
+        min_btn.setObjectName("WinCtrlBtn")
+        min_btn.setToolTip("Згорнути")
+        min_btn.setCursor(Qt.PointingHandCursor)
+        min_btn.clicked.connect(self.showMinimized)
+        tb_layout.addWidget(min_btn)
+
+        self.max_btn = QPushButton("□")
+        self.max_btn.setObjectName("WinCtrlBtn")
+        self.max_btn.setToolTip("На весь екран")
+        self.max_btn.setCursor(Qt.PointingHandCursor)
+        self.max_btn.clicked.connect(self._toggle_maximize)
+        tb_layout.addWidget(self.max_btn)
+
+        close_btn = QPushButton("✕")
+        close_btn.setObjectName("WinCloseBtn")
+        close_btn.setToolTip("Закрити")
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.clicked.connect(self.close)
+        tb_layout.addWidget(close_btn)
+
+        main_vbox.addWidget(self.title_bar)
+
+        # === ТІЛО ВІКНА ===
+        body_layout = QHBoxLayout()
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("Sidebar")
+        self.sidebar.setFixedWidth(225)
+        side_layout = QVBoxLayout(self.sidebar)
+        side_layout.setContentsMargins(16, 22, 16, 20)
+        side_layout.setSpacing(10)
+
+        profile_box = QFrame()
+        profile_box.setStyleSheet(
+            "background-color: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255,255,255,0.06); border-radius: 12px;"
+        )
+        p_layout = QHBoxLayout(profile_box)
+        p_layout.setContentsMargins(10, 10, 10, 10)
+        p_layout.setSpacing(10)
+
+        self.avatar_badge = QLabel(self._get_initial(self.config.get("username", "P")))
+        self.avatar_badge.setFixedSize(36, 36)
+        self.avatar_badge.setAlignment(Qt.AlignCenter)
+        self.avatar_badge.setStyleSheet(
+            "background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0ea5e9, stop:1 #10b981);"
+            "color: #ffffff; font-size: 16px; font-weight: 800; border-radius: 10px; border: none;"
+        )
+        p_layout.addWidget(self.avatar_badge)
+
+        p_text = QVBoxLayout()
+        p_text.setSpacing(1)
+        self.side_nick_label = QLabel(self.config.get("username", "Player"))
+        self.side_nick_label.setStyleSheet("font-weight: 700; font-size: 13px; color: #ffffff; border: none;")
+        p_text.addWidget(self.side_nick_label)
+
+        self.side_acc_type_label = QLabel("● Офлайн акаунт")
+        self.side_acc_type_label.setStyleSheet("font-size: 11px; color: #38bdf8; border: none;")
+        p_text.addWidget(self.side_acc_type_label)
+        p_layout.addLayout(p_text)
+
+        side_layout.addWidget(profile_box)
+        side_layout.addSpacing(8)
+
+        self.nav_buttons = []
+        pages = [
+            "▶   Головна",
+            "📦  Мої версії",
+            "🧩  Моди та збірки",
+            "⚙   Налаштування",
+        ]
+        for idx, title in enumerate(pages):
+            btn = QPushButton(title)
+            btn.setObjectName("NavBtn")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setProperty("active", idx == 0)
+            btn.clicked.connect(lambda _, i=idx: self._switch_page(i))
+            side_layout.addWidget(btn)
+            self.nav_buttons.append(btn)
+
+        side_layout.addStretch()
+
+        open_folder_btn = QPushButton("📁  Відкрити папку гри")
+        open_folder_btn.setObjectName("SecondaryBtn")
+        open_folder_btn.setCursor(Qt.PointingHandCursor)
+        open_folder_btn.clicked.connect(self._open_game_folder)
+        side_layout.addWidget(open_folder_btn)
+
+        body_layout.addWidget(self.sidebar)
+
+        self.stack = QStackedWidget()
+        body_layout.addWidget(self.stack)
+
+        self.stack.addWidget(self._build_play_page())            # 0 - Головна
+        self.stack.addWidget(self._build_versions_page())        # 1 - Мої версії
+        self.stack.addWidget(self._build_unified_mods_page())    # 2 - Моди та збірки
+        self.stack.addWidget(self._build_settings_page())        # 3 - Налаштування
+
+        main_vbox.addLayout(body_layout)
+
+    # === ПОВНОЕКРАННИЙ РЕЖИМ ТА ПЕРЕТЯГУВАННЯ ===
+
+    def _toggle_maximize(self):
+        if self._is_maximized:
+            self._is_maximized = False
+            self.outer_shell_layout.setContentsMargins(10, 10, 10, 10)
+            self.max_btn.setText("□")
+            self.max_btn.setToolTip("На весь екран")
+            self.showNormal()
+        else:
+            self._is_maximized = True
+            self.outer_shell_layout.setContentsMargins(0, 0, 0, 0)
+            self.max_btn.setText("❐")
+            self.max_btn.setToolTip("Відновити розмір")
+            self.showMaximized()
+
+        for widget in (self.root_frame, self.title_bar, self.sidebar):
+            widget.setProperty("maximized", self._is_maximized)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and event.pos().y() <= 54:
+            self._toggle_maximize()
+            event.accept()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and event.pos().y() <= 54 and not self._is_maximized:
+            self._drag_pos = event.globalPos() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() == Qt.LeftButton and not self._drag_pos.isNull() and not self._is_maximized:
+            self.move(event.globalPos() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = QPoint()
+
+    # === 0. ГОЛОВНА СТОРІНКА ===
+
+    def _build_play_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Page")
+        outer_layout = QHBoxLayout(page)
+        outer_layout.setContentsMargins(26, 22, 26, 24)
+        outer_layout.setSpacing(22)
+
+        left_col = QVBoxLayout()
+        left_col.setSpacing(14)
+
+        hero = QFrame()
+        hero.setObjectName("HeroBanner")
+        hero_layout = QVBoxLayout(hero)
+        hero_layout.setContentsMargins(22, 16, 22, 16)
+        hero_layout.setSpacing(4)
+
+        self.welcome_label = QLabel(f"З поверненням, {self.config.get('username', 'Player')}!")
+        self.welcome_label.setObjectName("SectionTitle")
+        hero_layout.addWidget(self.welcome_label)
+
+        subtitle = QLabel("Обери версію чи встановлену збірку знизу та натисни «Грати» праворуч.")
+        subtitle.setStyleSheet("color: #cbd5e1; font-size: 13px;")
+        subtitle.setWordWrap(True)
+        hero_layout.addWidget(subtitle)
+
+        left_col.addWidget(hero)
+
+        servers_card = QFrame()
+        servers_card.setObjectName("GlassCard")
+        srv_card_layout = QVBoxLayout(servers_card)
+        srv_card_layout.setContentsMargins(18, 14, 18, 14)
+        srv_card_layout.setSpacing(10)
+
+        srv_header = QHBoxLayout()
+        srv_title = QLabel("🌐  СПИСОК СЕРВЕРІВ")
+        srv_title.setStyleSheet("font-size: 11px; font-weight: 800; color: #38bdf8; letter-spacing: 1px;")
+        srv_header.addWidget(srv_title)
+
+        self.servers_source_lbl = QLabel("")
+        self.servers_source_lbl.setObjectName("Hint")
+        srv_header.addWidget(self.servers_source_lbl)
+        srv_header.addStretch()
+
+        add_srv_btn = QPushButton("+ Додати сервер")
+        add_srv_btn.setObjectName("InstallBtn")
+        add_srv_btn.setCursor(Qt.PointingHandCursor)
+        add_srv_btn.setStyleSheet("padding: 5px 12px; font-size: 11px; border-radius: 8px;")
+        add_srv_btn.clicked.connect(self._on_add_server_clicked)
+        srv_header.addWidget(add_srv_btn)
+
+        refresh_srv_btn = QPushButton("↻ Оновити")
+        refresh_srv_btn.setObjectName("SecondaryBtn")
+        refresh_srv_btn.setCursor(Qt.PointingHandCursor)
+        refresh_srv_btn.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        refresh_srv_btn.clicked.connect(self._refresh_servers_list)
+        srv_header.addWidget(refresh_srv_btn)
+
+        srv_card_layout.addLayout(srv_header)
+
+        srv_scroll = QScrollArea()
+        srv_scroll.setWidgetResizable(True)
+        srv_scroll_content = QWidget()
+        srv_scroll_content.setObjectName("ScrollContent")
+        self.servers_list_layout = QVBoxLayout(srv_scroll_content)
+        self.servers_list_layout.setContentsMargins(0, 0, 4, 0)
+        self.servers_list_layout.setSpacing(8)
+        srv_scroll.setWidget(srv_scroll_content)
+
+        srv_card_layout.addWidget(srv_scroll, stretch=1)
+        left_col.addWidget(servers_card, stretch=1)
+
+        status_row = QHBoxLayout()
+        self.status_label = QLabel("Система готова до запуску")
+        self.status_label.setStyleSheet("color: #94a3b8; font-size: 13px; font-weight: 500;")
+        status_row.addWidget(self.status_label)
+        status_row.addStretch()
+
+        self.percent_label = QLabel("")
+        self.percent_label.setStyleSheet("color: #38bdf8; font-weight: 800; font-size: 13px;")
+        status_row.addWidget(self.percent_label)
+        left_col.addLayout(status_row)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        left_col.addWidget(self.progress_bar)
+
+        bottom_launch_row = QHBoxLayout()
+        bottom_launch_row.setSpacing(14)
+
+        ver_card = QFrame()
+        ver_card.setObjectName("GlassCard")
+        ver_card_layout = QVBoxLayout(ver_card)
+        ver_card_layout.setContentsMargins(18, 14, 18, 14)
+        ver_card_layout.setSpacing(10)
+
+        ver_top = QHBoxLayout()
+        ver_tag = QLabel("ВЕРСІЯ / ЗБІРКА MINECRAFT")
+        ver_tag.setStyleSheet("font-size: 10px; font-weight: 800; color: #38bdf8; letter-spacing: 1px;")
+        ver_top.addWidget(ver_tag)
+        ver_top.addStretch()
+
+        self.snapshots_cb = QCheckBox("Snapshots")
+        self.snapshots_cb.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.snapshots_cb.stateChanged.connect(self._load_versions)
+        ver_top.addWidget(self.snapshots_cb)
+
+        open_ver_mods_btn = QPushButton("🧩 Моди та збірки")
+        open_ver_mods_btn.setObjectName("SecondaryBtn")
+        open_ver_mods_btn.setCursor(Qt.PointingHandCursor)
+        open_ver_mods_btn.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        open_ver_mods_btn.clicked.connect(lambda: self._switch_page(2))
+        ver_top.addWidget(open_ver_mods_btn)
+
+        manage_ver_btn = QPushButton("📦 Керувати")
+        manage_ver_btn.setObjectName("SecondaryBtn")
+        manage_ver_btn.setCursor(Qt.PointingHandCursor)
+        manage_ver_btn.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        manage_ver_btn.clicked.connect(lambda: self._switch_page(1))
+        ver_top.addWidget(manage_ver_btn)
+        ver_card_layout.addLayout(ver_top)
+
+        self.version_combo = QComboBox()
+        self.version_combo.addItem(self.config.get("version", "1.20.4"), userData=self.config.get("version", "1.20.4"))
+        self.version_combo.currentIndexChanged.connect(self._on_version_combo_changed)
+        ver_card_layout.addWidget(self.version_combo)
+
+        bottom_launch_row.addWidget(ver_card, stretch=3)
+
+        self.play_btn = QPushButton("▶  ГРАТИ")
+        self.play_btn.setObjectName("PlayBtn")
+        self.play_btn.setMinimumWidth(195)
+        self.play_btn.setMinimumHeight(86)
+        self.play_btn.setCursor(Qt.PointingHandCursor)
+        self.play_btn.clicked.connect(self._on_play_or_stop_clicked)
+        self._add_glow(self.play_btn, "#10b981", blur=30)
+        bottom_launch_row.addWidget(self.play_btn, stretch=1)
+
+        left_col.addLayout(bottom_launch_row)
+
+        outer_layout.addLayout(left_col, stretch=3)
+
+        skin_panel = QFrame()
+        skin_panel.setObjectName("SkinStage")
+        skin_panel.setFixedWidth(265)
+        skin_layout = QVBoxLayout(skin_panel)
+        skin_layout.setContentsMargins(18, 18, 18, 18)
+        skin_layout.setSpacing(8)
+
+        skin_tag = QLabel("3D ПЕРСОНАЖ")
+        skin_tag.setAlignment(Qt.AlignCenter)
+        skin_tag.setStyleSheet("font-size: 11px; font-weight: 800; color: #38bdf8; letter-spacing: 1.5px;")
+        skin_layout.addWidget(skin_tag)
+
+        skin_layout.addStretch()
+
+        self.skin_image_label = QLabel("Завантаження...")
+        self.skin_image_label.setAlignment(Qt.AlignCenter)
+        self.skin_image_label.setMinimumHeight(255)
+        self.skin_image_label.setStyleSheet("color: #64748b; font-size: 13px;")
+        skin_layout.addWidget(self.skin_image_label)
+
+        skin_layout.addStretch()
+
+        acc_box = QFrame()
+        acc_box.setStyleSheet(
+            "background-color: rgba(9, 13, 22, 0.72); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 12px;"
+        )
+        acc_box_layout = QVBoxLayout(acc_box)
+        acc_box_layout.setContentsMargins(10, 8, 10, 8)
+        acc_box_layout.setSpacing(2)
+
+        self.skin_acc_badge_lbl = QLabel("АКТИВНИЙ АКАУНТ")
+        self.skin_acc_badge_lbl.setAlignment(Qt.AlignCenter)
+        self.skin_acc_badge_lbl.setStyleSheet("font-size: 9px; font-weight: 800; color: #38bdf8; letter-spacing: 1px; border: none;")
+        acc_box_layout.addWidget(self.skin_acc_badge_lbl)
+
+        self.skin_nick_label = QLabel(self.config.get("username", "Player"))
+        self.skin_nick_label.setAlignment(Qt.AlignCenter)
+        self.skin_nick_label.setStyleSheet("font-size: 17px; font-weight: 800; color: #ffffff; border: none;")
+        acc_box_layout.addWidget(self.skin_nick_label)
+
+        self.skin_status_label = QLabel("Оновлення...")
+        self.skin_status_label.setObjectName("Hint")
+        self.skin_status_label.setAlignment(Qt.AlignCenter)
+        self.skin_status_label.setStyleSheet("border: none; font-size: 11px; color: #7c8ba1;")
+        acc_box_layout.addWidget(self.skin_status_label)
+
+        skin_layout.addWidget(acc_box)
+
+        switch_acc_btn = QPushButton("👤  Змінити акаунт")
+        switch_acc_btn.setObjectName("SecondaryBtn")
+        switch_acc_btn.setCursor(Qt.PointingHandCursor)
+        switch_acc_btn.clicked.connect(lambda: self._switch_page(3))
+        skin_layout.addWidget(switch_acc_btn)
+
+        upload_skin_btn = QPushButton("🖼  Змінити скін (.png)")
+        upload_skin_btn.setObjectName("SecondaryBtn")
+        upload_skin_btn.setCursor(Qt.PointingHandCursor)
+        upload_skin_btn.clicked.connect(self._choose_custom_skin)
+        skin_layout.addWidget(upload_skin_btn)
+
+        self.reset_skin_btn = QPushButton("↺  Скинути до нікнейму")
+        self.reset_skin_btn.setObjectName("SecondaryBtn")
+        self.reset_skin_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_skin_btn.clicked.connect(self._reset_custom_skin)
+        self.reset_skin_btn.setVisible(bool(self.config.get("custom_skin_path")))
+        skin_layout.addWidget(self.reset_skin_btn)
+
+        outer_layout.addWidget(skin_panel, stretch=0)
+
+        return page
+
+    # === ЛОГІКА СПИСКУ СЕРВЕРІВ ===
+
+    def _on_add_server_clicked(self):
+        dlg = AddServerDialog(self)
+        if dlg.exec_() == QDialog.Accepted:
+            srv_name = dlg.name_input.text().strip() or "Сервер Minecraft"
+            srv_ip = dlg.ip_input.text().strip()
+            if not srv_ip:
+                StyledDialog.show_message(
+                    self,
+                    "Порожня адреса",
+                    "Вкажи IP-адресу або домен сервера (наприклад: play.sunflower.in.ua).",
+                    "warning",
+                )
+                return
+
+            ver_id = self.config.get("version", "1.20.4")
+            add_server_to_version(ver_id, srv_name, srv_ip)
+            self._refresh_servers_list()
+
+    def _on_delete_server_clicked(self, srv_ip: str, srv_name: str):
+        ver_id = self.config.get("version", "1.20.4")
+        remove_server_from_version(ver_id, srv_ip, srv_name)
+        self._refresh_servers_list()
+
+    def _copy_server_ip(self, ip: str, btn: QPushButton):
+        clipboard = QApplication.clipboard()
+        if clipboard:
+            clipboard.setText(ip)
+        btn.setText("✓ Скопійовано")
+        QTimer.singleShot(1500, lambda: btn.setText("📋 IP"))
+
+    def _refresh_servers_list(self):
+        if not hasattr(self, "servers_list_layout"):
+            return
+
+        if self.server_ping_worker is not None:
+            self.server_ping_worker.cancel()
+            self.server_ping_worker = None
+
+        self._server_row_widgets.clear()
+
+        while self.servers_list_layout.count():
+            item = self.servers_list_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        ver_id = self.config.get("version", "1.20.4")
+        servers, source_path = get_servers_for_version(ver_id)
+
+        if source_path.exists():
+            rel_hint = f"({source_path.parent.name}/servers.dat)"
+        else:
+            rel_hint = "(servers.dat ще не створено)"
+        self.servers_source_lbl.setText(rel_hint)
+
+        if not servers:
+            empty_lbl = QLabel(
+                "У цій збірці ще немає збережених серверів.\n"
+                "Натисни «+ Додати сервер» вище або додай його у грі."
+            )
+            empty_lbl.setObjectName("Hint")
+            empty_lbl.setAlignment(Qt.AlignCenter)
+            empty_lbl.setWordWrap(True)
+            empty_lbl.setStyleSheet("padding: 24px 12px; color: #7c8ba1; font-size: 12px;")
+            self.servers_list_layout.addWidget(empty_lbl)
+            self.servers_list_layout.addStretch()
+            return
+
+        ips_to_ping = []
+        for srv in servers:
+            ip_addr = srv["ip"]
+            ips_to_ping.append(ip_addr)
+
+            row = QFrame()
+            row.setObjectName("AccountRow")
+            r_layout = QHBoxLayout(row)
+            r_layout.setContentsMargins(12, 9, 12, 9)
+            r_layout.setSpacing(12)
+
+            icon_lbl = QLabel()
+            icon_lbl.setFixedSize(36, 36)
+            icon_lbl.setAlignment(Qt.AlignCenter)
+            icon_pix = QPixmap()
+            if srv.get("icon_bytes") and icon_pix.loadFromData(srv["icon_bytes"]):
+                icon_lbl.setPixmap(icon_pix.scaled(36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                icon_lbl.setStyleSheet("border-radius: 8px; background-color: #090d16;")
+            else:
+                icon_lbl.setText("🌐")
+                icon_lbl.setStyleSheet(
+                    "background-color: rgba(56, 189, 248, 0.14); color: #38bdf8; "
+                    "border-radius: 8px; font-size: 16px;"
+                )
+            r_layout.addWidget(icon_lbl)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(2)
+
+            name_lbl = QLabel(srv["name"])
+            name_lbl.setStyleSheet("font-weight: 700; font-size: 14px; color: #ffffff;")
+            info_col.addWidget(name_lbl)
+
+            ip_lbl = QLabel(ip_addr)
+            ip_lbl.setStyleSheet("font-size: 12px; color: #38bdf8; font-family: Consolas, monospace;")
+            info_col.addWidget(ip_lbl)
+
+            r_layout.addLayout(info_col, stretch=1)
+
+            status_box = QVBoxLayout()
+            status_box.setSpacing(2)
+            status_box.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+            top_status_row = QHBoxLayout()
+            top_status_row.setSpacing(6)
+            top_status_row.setAlignment(Qt.AlignRight)
+
+            status_lbl = QLabel("● Перевірка...")
+            status_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #94a3b8;")
+            top_status_row.addWidget(status_lbl)
+
+            signal_widget = SignalBarsWidget()
+            signal_widget.set_checking()
+            top_status_row.addWidget(signal_widget)
+
+            status_box.addLayout(top_status_row)
+
+            ping_detail_lbl = QLabel("Опитування сервера...")
+            ping_detail_lbl.setAlignment(Qt.AlignRight)
+            ping_detail_lbl.setStyleSheet("font-size: 11px; color: #64748b;")
+            status_box.addWidget(ping_detail_lbl)
+
+            r_layout.addLayout(status_box)
+
+            copy_btn = QPushButton("📋 IP")
+            copy_btn.setObjectName("SecondaryBtn")
+            copy_btn.setCursor(Qt.PointingHandCursor)
+            copy_btn.setToolTip("Скопіювати адресу сервера")
+            copy_btn.clicked.connect(lambda _, a=ip_addr, b=copy_btn: self._copy_server_ip(a, b))
+            r_layout.addWidget(copy_btn)
+
+            del_srv_btn = QPushButton("🗑")
+            del_srv_btn.setObjectName("DangerBtn")
+            del_srv_btn.setCursor(Qt.PointingHandCursor)
+            del_srv_btn.setToolTip("Видалити сервер зі списку")
+            del_srv_btn.clicked.connect(
+                lambda _, a=ip_addr, n=srv["name"]: self._on_delete_server_clicked(a, n)
+            )
+            r_layout.addWidget(del_srv_btn)
+
+            self._server_row_widgets.setdefault(ip_addr, []).append(
+                (status_lbl, ping_detail_lbl, signal_widget, icon_lbl)
+            )
+            self.servers_list_layout.addWidget(row)
+
+        self.servers_list_layout.addStretch()
+
+        self.server_ping_worker = ServerStatusPingWorker(ips_to_ping)
+        self.server_ping_worker.server_pinged.connect(self._on_server_pinged)
+        self.server_ping_worker.start()
+
+    def _on_server_pinged(self, ip_addr: str, info: dict):
+        widgets_list = self._server_row_widgets.get(ip_addr, [])
+        for status_lbl, ping_detail_lbl, signal_widget, icon_lbl in widgets_list:
+            if info.get("online"):
+                ping_ms = info.get("ping_ms", 0)
+                p_on = info.get("players_online", 0)
+                p_max = info.get("players_max", 0)
+
+                status_lbl.setText("● Онлайн")
+                status_lbl.setStyleSheet("font-size: 12px; font-weight: 800; color: #10b981;")
+                ping_detail_lbl.setText(f"{p_on}/{p_max} гравців  ·  {ping_ms} мс")
+                ping_detail_lbl.setStyleSheet("font-size: 11px; color: #94a3b8; font-weight: 600;")
+                signal_widget.set_ping_ms(ping_ms)
+
+                fav = info.get("favicon_bytes", b"")
+                if fav and icon_lbl.pixmap() is None:
+                    pix = QPixmap()
+                    if pix.loadFromData(fav):
+                        icon_lbl.setText("")
+                        icon_lbl.setPixmap(pix.scaled(36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                        icon_lbl.setStyleSheet("border-radius: 8px; background-color: #090d16;")
+            else:
+                status_lbl.setText("● Вимкнено")
+                status_lbl.setStyleSheet("font-size: 12px; font-weight: 800; color: #ef4444;")
+                ping_detail_lbl.setText("Немає зв'язку")
+                ping_detail_lbl.setStyleSheet("font-size: 11px; color: #64748b;")
+                signal_widget.set_offline()
+
+    # === 1. МЕНЕДЖЕР ВСТАНОВЛЕНИХ ВЕРСІЙ ===
+
+    def _build_versions_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Page")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(28, 22, 28, 24)
+        layout.setSpacing(14)
+
+        top_row = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title = QLabel("Мої встановлені версії та збірки")
+        title.setObjectName("SectionTitle")
+        title_box.addWidget(title)
+
+        sub = QLabel(
+            "Кожна встановлена збірка має власну ізольовану папку mods, конфіги та список серверів."
+        )
+        sub.setObjectName("Hint")
+        sub.setWordWrap(True)
+        title_box.addWidget(sub)
+        top_row.addLayout(title_box, stretch=1)
+
+        refresh_btn = QPushButton("↻  Оновити список")
+        refresh_btn.setObjectName("SecondaryBtn")
+        refresh_btn.setCursor(Qt.PointingHandCursor)
+        refresh_btn.clicked.connect(self._load_versions)
+        top_row.addWidget(refresh_btn)
+
+        layout.addLayout(top_row)
+
+        search_card = QFrame()
+        search_card.setObjectName("GlassCard")
+        s_layout = QHBoxLayout(search_card)
+        s_layout.setContentsMargins(16, 10, 16, 10)
+        s_layout.setSpacing(12)
+
+        self.installed_search_input = QLineEdit()
+        self.installed_search_input.setPlaceholderText("🔍 Пошук серед встановлених версій за назвою або ID...")
+        self.installed_search_input.textChanged.connect(self._refresh_installed_versions_manager)
+        s_layout.addWidget(self.installed_search_input)
+
+        self.installed_count_label = QLabel("Встановлено: 0")
+        self.installed_count_label.setStyleSheet("color: #38bdf8; font-weight: 700; font-size: 13px;")
+        s_layout.addWidget(self.installed_count_label)
+
+        layout.addWidget(search_card)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll_content = QWidget()
+        scroll_content.setObjectName("ScrollContent")
+        self.installed_versions_layout = QVBoxLayout(scroll_content)
+        self.installed_versions_layout.setContentsMargins(0, 0, 6, 0)
+        self.installed_versions_layout.setSpacing(10)
+        scroll.setWidget(scroll_content)
+
+        layout.addWidget(scroll, stretch=1)
+        return page
+
+    def _get_version_display_name(self, ver_id: str) -> str:
+        aliases = self.config.get("version_aliases", {})
+        custom_name = aliases.get(ver_id, "").strip()
+        if custom_name:
+            return custom_name
+        return ver_id
+
+    def _refresh_installed_versions_manager(self):
+        while self.installed_versions_layout.count():
+            item = self.installed_versions_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        query = self.installed_search_input.text().strip().lower() if hasattr(self, "installed_search_input") else ""
+        aliases = self.config.get("version_aliases", {})
+        active_ver = self.config.get("version", "")
+
+        sorted_installed = sorted(self.installed_versions, reverse=True)
+        self.installed_count_label.setText(f"Встановлено: {len(sorted_installed)}")
+
+        shown = 0
+        for ver_id in sorted_installed:
+            custom_name = aliases.get(ver_id, "").strip()
+            if query and query not in ver_id.lower() and query not in custom_name.lower():
+                continue
+
+            shown += 1
+            is_active = ver_id == active_ver
+
+            row = QFrame()
+            row.setObjectName("AccountRow")
+            row.setProperty("selected", is_active)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(16, 12, 16, 12)
+            row_layout.setSpacing(12)
+
+            v_low = ver_id.lower()
+            prof_mc, prof_loader = detect_profile_mc_and_loader(ver_id, custom_name)
+            if custom_name and ("(" in custom_name or "pack" in v_low):
+                badge_text, badge_color = "ЗБІРКА", "#a855f7"
+            elif prof_loader == "fabric":
+                badge_text, badge_color = "FABRIC", "#38bdf8"
+            elif prof_loader in ("forge", "neoforge"):
+                badge_text, badge_color = prof_loader.upper(), "#f59e0b"
+            else:
+                badge_text, badge_color = "VANILLA", "#10b981"
+
+            icon_lbl = QLabel()
+            icon_lbl.setFixedSize(46, 46)
+            icon_lbl.setAlignment(Qt.AlignCenter)
+
+            icon_path = GAME_DIR / "versions" / ver_id / "icon.png"
+            pix = QPixmap(str(icon_path)) if icon_path.exists() else QPixmap()
+
+            if not pix.isNull():
+                icon_lbl.setPixmap(pix.scaled(46, 46, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+                icon_lbl.setStyleSheet("border-radius: 10px; background-color: #090d16; border: 1px solid rgba(56, 189, 248, 0.35);")
+            else:
+                emoji = "📦" if (custom_name and ("(" in custom_name or "pack" in v_low)) else ("🧩" if prof_loader != "vanilla" else "🟩")
+                icon_lbl.setText(emoji)
+                icon_lbl.setStyleSheet(
+                    f"background-color: rgba(255,255,255,0.05); color: {badge_color}; "
+                    f"border: 1px solid {badge_color}; border-radius: 10px; font-size: 20px;"
+                )
+            row_layout.addWidget(icon_lbl)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(3)
+
+            main_title = custom_name if custom_name else ver_id
+            active_mark = "   ✓ Обрано для запуску" if is_active else ""
+            title_lbl = QLabel(f"{main_title}{active_mark}")
+            title_lbl.setStyleSheet(
+                "font-size: 15px; font-weight: 800; color: #38bdf8;"
+                if is_active
+                else "font-size: 15px; font-weight: 700; color: #ffffff;"
+            )
+            info_col.addWidget(title_lbl)
+
+            sub_parts = [f"[{badge_text}]", f"ID: {ver_id}"]
+            if prof_mc:
+                sub_parts.append(f"MC {prof_mc}")
+            if prof_loader != "vanilla":
+                sub_parts.append(f"Ядро: {prof_loader.capitalize()}")
+            sub_lbl = QLabel("  ·  ".join(sub_parts))
+            sub_lbl.setObjectName("Hint")
+            info_col.addWidget(sub_lbl)
+
+            row_layout.addLayout(info_col, stretch=1)
+
+            if not is_active and not self._is_game_running:
+                select_btn = QPushButton("Обрати")
+                select_btn.setObjectName("SecondaryBtn")
+                select_btn.setCursor(Qt.PointingHandCursor)
+                select_btn.clicked.connect(lambda _, v=ver_id: self._select_version_from_manager(v))
+                row_layout.addWidget(select_btn)
+
+            mods_btn = QPushButton("🧩 Моди збірки")
+            mods_btn.setObjectName("SecondaryBtn")
+            mods_btn.setCursor(Qt.PointingHandCursor)
+            mods_btn.clicked.connect(lambda _, v=ver_id: self._open_installed_mods_for_version(v))
+            row_layout.addWidget(mods_btn)
+
+            rename_btn = QPushButton("✏ Переназвати")
+            rename_btn.setObjectName("SecondaryBtn")
+            rename_btn.setCursor(Qt.PointingHandCursor)
+            rename_btn.clicked.connect(lambda _, v=ver_id: self._rename_installed_version(v))
+            row_layout.addWidget(rename_btn)
+
+            del_btn = QPushButton("🗑 Видалити")
+            del_btn.setObjectName("DangerBtn")
+            del_btn.setCursor(Qt.PointingHandCursor)
+            del_btn.clicked.connect(lambda _, v=ver_id: self._delete_installed_version(v))
+            row_layout.addWidget(del_btn)
+
+            self.installed_versions_layout.addWidget(row)
+
+        if shown == 0:
+            empty_lbl = QLabel("Встановлених версій поки немає. Встанови збірку або версію у вкладці «Моди та збірки».")
+            empty_lbl.setObjectName("Hint")
+            empty_lbl.setWordWrap(True)
+            empty_lbl.setAlignment(Qt.AlignCenter)
+            empty_lbl.setStyleSheet("padding: 32px; color: #7c8ba1; font-size: 13px;")
+            self.installed_versions_layout.addWidget(empty_lbl)
+
+        self.installed_versions_layout.addStretch()
+
+    def _select_version_from_manager(self, ver_id: str):
+        if self._is_game_running:
+            return
+        self.config["version"] = ver_id
+        save_config(self.config)
+        self._rebuild_version_combo()
+        self._refresh_installed_versions_manager()
+        self._refresh_servers_list()
+        if self._catalog_mode == "mod":
+            self._apply_active_pack_filters_to_catalog()
+            self._search_modrinth_catalog()
+
+    def _rename_installed_version(self, ver_id: str):
+        aliases = self.config.get("version_aliases", {})
+        current_alias = aliases.get(ver_id, "")
+
+        dlg = VersionInputDialog(
+            self,
+            title="Переназвати версію або збірку",
+            subtitle=f"Задай зрозумілу назву для «{ver_id}»:",
+            current_text=current_alias,
+            confirm_only=False,
+        )
+        if dlg.exec_() == QDialog.Accepted and dlg.input_field is not None:
+            new_name = dlg.input_field.text().strip()
+            if new_name:
+                aliases[ver_id] = new_name
+            else:
+                aliases.pop(ver_id, None)
+
+            self.config["version_aliases"] = aliases
+            save_config(self.config)
+            self._rebuild_version_combo()
+            self._refresh_installed_versions_manager()
+            self._sync_installed_mods_ver_combo()
+
+    def _delete_installed_version(self, ver_id: str):
+        if self._is_game_running and self.config.get("version") == ver_id:
+            StyledDialog.show_message(
+                self,
+                "Версія зараз запущена",
+                "Спочатку натисни «⏹ ЗУПИНИТИ» на головній сторінці.",
+                "warning",
+            )
+            return
+
+        dlg = VersionInputDialog(
+            self,
+            title="Видалити встановлену версію?",
+            subtitle=f"Папка «versions/{ver_id}» разом із модами та конфігами буде повністю видалена.",
+            confirm_only=True,
+        )
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        ver_folder = GAME_DIR / "versions" / ver_id
+        try:
+            if ver_folder.exists() and ver_folder.is_dir():
+                shutil.rmtree(ver_folder)
+        except Exception as exc:
+            StyledDialog.show_message(self, "Помилка видалення", f"Не вдалося видалити папку:\n{exc}", "error")
+            return
+
+        aliases = self.config.get("version_aliases", {})
+        aliases.pop(ver_id, None)
+        self.config["version_aliases"] = aliases
+        save_config(self.config)
+
+        self._load_versions()
+        StyledDialog.show_message(self, "Видалено", f"Збірку «{ver_id}» видалено.", "success")
+
+    # === 2. СУЦІЛЬНА ВКЛАДКА: МОДИ, ЦІЛІ ЗБІРКИ ТА ЯДРА ===
+
+    def _build_unified_mods_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Page")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(28, 20, 28, 22)
+        layout.setSpacing(12)
+
+        top_row = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        title = QLabel("Моди та цілі збірки")
+        title.setObjectName("SectionTitle")
+        title_box.addWidget(title)
+
+        sub = QLabel(
+            "Встановлюй готові збірки модів у 1 клік, завантажуй окремі моди під обрану збірку або керуй вже встановленими."
+        )
+        sub.setObjectName("Hint")
+        sub.setWordWrap(True)
+        title_box.addWidget(sub)
+        top_row.addLayout(title_box, stretch=1)
+
+        self.subtab_modpacks_btn = QPushButton("📦 Готові збірки")
+        self.subtab_modpacks_btn.setObjectName("SubTabBtn")
+        self.subtab_modpacks_btn.setCursor(Qt.PointingHandCursor)
+        self.subtab_modpacks_btn.setProperty("active", True)
+        self.subtab_modpacks_btn.clicked.connect(lambda: self._switch_mods_subtab("modpack"))
+        top_row.addWidget(self.subtab_modpacks_btn)
+
+        self.subtab_mods_btn = QPushButton("🧩 Окремі моди")
+        self.subtab_mods_btn.setObjectName("SubTabBtn")
+        self.subtab_mods_btn.setCursor(Qt.PointingHandCursor)
+        self.subtab_mods_btn.setProperty("active", False)
+        self.subtab_mods_btn.clicked.connect(lambda: self._switch_mods_subtab("mod"))
+        top_row.addWidget(self.subtab_mods_btn)
+
+        self.subtab_installed_btn = QPushButton("🗂 Встановлені у збірці")
+        self.subtab_installed_btn.setObjectName("SubTabBtn")
+        self.subtab_installed_btn.setCursor(Qt.PointingHandCursor)
+        self.subtab_installed_btn.setProperty("active", False)
+        self.subtab_installed_btn.clicked.connect(lambda: self._switch_mods_subtab("installed"))
+        top_row.addWidget(self.subtab_installed_btn)
+
+        layout.addLayout(top_row)
+
+        self.mods_sub_stack = QStackedWidget()
+        self.mods_sub_stack.addWidget(self._build_catalog_subview())
+        self.mods_sub_stack.addWidget(self._build_installed_mods_subview())
+        layout.addWidget(self.mods_sub_stack, stretch=1)
+
+        self.loader_status_label = QLabel("Обери збірку або мод зі списку для автоматичного встановлення")
+        self.loader_status_label.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        layout.addWidget(self.loader_status_label)
+
+        self.loader_progress_bar = QProgressBar()
+        self.loader_progress_bar.setValue(0)
+        self.loader_progress_bar.setTextVisible(False)
+        layout.addWidget(self.loader_progress_bar)
+
+        return page
+
+    def _build_catalog_subview(self) -> QWidget:
+        w = QWidget()
+        w.setObjectName("Page")
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        search_card = QFrame()
+        search_card.setObjectName("GlassCard")
+        s_layout = QHBoxLayout(search_card)
+        s_layout.setContentsMargins(14, 10, 14, 10)
+        s_layout.setSpacing(10)
+
+        self.catalog_search_input = QLineEdit()
+        self.catalog_search_input.setPlaceholderText("🔍 Пошук збірок або модів (наприклад: Sodium, Create, Better MC, Cobblemon)...")
+        self.catalog_search_input.returnPressed.connect(self._search_modrinth_catalog)
+        s_layout.addWidget(self.catalog_search_input, stretch=3)
+
+        self.catalog_mc_combo = QComboBox()
+        self.catalog_mc_combo.setMinimumWidth(135)
+        self.catalog_mc_combo.addItems(["Усі версії", "1.21.4", "1.21.1", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.16.5", "1.12.2"])
+        self.catalog_mc_combo.currentIndexChanged.connect(self._search_modrinth_catalog)
+        s_layout.addWidget(self.catalog_mc_combo)
+
+        self.catalog_loader_combo = QComboBox()
+        self.catalog_loader_combo.setMinimumWidth(125)
+        self.catalog_loader_combo.addItems(["Усі ядра", "Fabric", "Forge", "NeoForge"])
+        self.catalog_loader_combo.currentIndexChanged.connect(self._search_modrinth_catalog)
+        s_layout.addWidget(self.catalog_loader_combo)
+
+        search_btn = QPushButton("Знайти")
+        search_btn.setObjectName("InstallBtn")
+        search_btn.setCursor(Qt.PointingHandCursor)
+        search_btn.clicked.connect(self._search_modrinth_catalog)
+        s_layout.addWidget(search_btn)
+
+        layout.addWidget(search_card)
+
+        quick_core_bar = QFrame()
+        quick_core_bar.setObjectName("AccountRow")
+        qc_layout = QHBoxLayout(quick_core_bar)
+        qc_layout.setContentsMargins(14, 7, 14, 7)
+        qc_layout.setSpacing(10)
+
+        qc_lbl = QLabel("⚡ Швидке створення чистого ядра:")
+        qc_lbl.setStyleSheet("font-size: 12px; font-weight: 700; color: #38bdf8;")
+        qc_layout.addWidget(qc_lbl)
+
+        self.loader_mc_version_combo = QComboBox()
+        self.loader_mc_version_combo.setMinimumWidth(110)
+        self.loader_mc_version_combo.addItems(["1.21.4", "1.21.1", "1.20.4", "1.20.1", "1.19.4", "1.18.2", "1.16.5", "1.12.2"])
+        self.loader_mc_version_combo.currentTextChanged.connect(self._fetch_loader_builds_for_mc)
+        qc_layout.addWidget(self.loader_mc_version_combo)
+
+        self.fabric_version_combo = QComboBox()
+        self.fabric_version_combo.setMinimumWidth(155)
+        self.fabric_version_combo.addItem("Автоматично (остання)")
+        qc_layout.addWidget(self.fabric_version_combo)
+
+        btn_fabric = QPushButton("+ Fabric")
+        btn_fabric.setObjectName("SecondaryBtn")
+        btn_fabric.setCursor(Qt.PointingHandCursor)
+        btn_fabric.clicked.connect(lambda: self._on_install_loader("fabric"))
+        qc_layout.addWidget(btn_fabric)
+
+        self.forge_version_combo = QComboBox()
+        self.forge_version_combo.setMinimumWidth(155)
+        self.forge_version_combo.addItem("Автоматично (рекомендована)")
+        qc_layout.addWidget(self.forge_version_combo)
+
+        btn_forge = QPushButton("+ Forge")
+        btn_forge.setObjectName("SecondaryBtn")
+        btn_forge.setCursor(Qt.PointingHandCursor)
+        btn_forge.clicked.connect(lambda: self._on_install_loader("forge"))
+        qc_layout.addWidget(btn_forge)
+
+        self.loader_buttons = [btn_fabric, btn_forge]
+        qc_layout.addStretch()
+        layout.addWidget(quick_core_bar)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll_content = QWidget()
+        scroll_content.setObjectName("ScrollContent")
+        self.catalog_results_layout = QVBoxLayout(scroll_content)
+        self.catalog_results_layout.setContentsMargins(0, 0, 6, 0)
+        self.catalog_results_layout.setSpacing(8)
+        scroll.setWidget(scroll_content)
+
+        layout.addWidget(scroll, stretch=1)
+        return w
+
+    def _build_installed_mods_subview(self) -> QWidget:
+        w = QWidget()
+        w.setObjectName("Page")
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        bar = QFrame()
+        bar.setObjectName("GlassCard")
+        b_layout = QHBoxLayout(bar)
+        b_layout.setContentsMargins(14, 10, 14, 10)
+        b_layout.setSpacing(10)
+
+        lbl = QLabel("Збірка:")
+        lbl.setStyleSheet("font-weight: 700; color: #ffffff;")
+        b_layout.addWidget(lbl)
+
+        self.installed_mods_ver_combo = QComboBox()
+        self.installed_mods_ver_combo.setMinimumWidth(230)
+        self.installed_mods_ver_combo.currentIndexChanged.connect(self._refresh_installed_mods_list)
+        b_layout.addWidget(self.installed_mods_ver_combo)
+
+        self.installed_mods_search = QLineEdit()
+        self.installed_mods_search.setPlaceholderText("🔍 Фільтр встановлених модів...")
+        self.installed_mods_search.textChanged.connect(self._refresh_installed_mods_list)
+        b_layout.addWidget(self.installed_mods_search, stretch=1)
+
+        add_local_btn = QPushButton("+ Додати .jar з ПК")
+        add_local_btn.setObjectName("InstallBtn")
+        add_local_btn.setCursor(Qt.PointingHandCursor)
+        add_local_btn.clicked.connect(self._on_add_local_mods_clicked)
+        b_layout.addWidget(add_local_btn)
+
+        open_dir_btn = QPushButton("📂 Папка mods")
+        open_dir_btn.setObjectName("SecondaryBtn")
+        open_dir_btn.setCursor(Qt.PointingHandCursor)
+        open_dir_btn.clicked.connect(
+            lambda: self._open_mods_folder(self.installed_mods_ver_combo.currentData() or "")
+        )
+        b_layout.addWidget(open_dir_btn)
+
+        layout.addWidget(bar)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll_content = QWidget()
+        scroll_content.setObjectName("ScrollContent")
+        self.installed_mods_list_layout = QVBoxLayout(scroll_content)
+        self.installed_mods_list_layout.setContentsMargins(0, 0, 6, 0)
+        self.installed_mods_list_layout.setSpacing(8)
+        scroll.setWidget(scroll_content)
+
+        layout.addWidget(scroll, stretch=1)
+        return w
+
+    def _apply_active_pack_filters_to_catalog(self):
+        """Автоматично виставляє фільтри пошуку під активну збірку на Головній."""
+        active_ver = self.config.get("version", "")
+        alias = self.config.get("version_aliases", {}).get(active_ver, "")
+        mc_ver, loader = detect_profile_mc_and_loader(active_ver, alias)
+
+        self.catalog_mc_combo.blockSignals(True)
+        if mc_ver:
+            idx = self.catalog_mc_combo.findText(mc_ver)
+            if idx < 0:
+                self.catalog_mc_combo.insertItem(1, mc_ver)
+                idx = 1
+            self.catalog_mc_combo.setCurrentIndex(idx)
+        else:
+            self.catalog_mc_combo.setCurrentIndex(0)
+        self.catalog_mc_combo.blockSignals(False)
+
+        self.catalog_loader_combo.blockSignals(True)
+        loader_map = {
+            "fabric": "Fabric",
+            "quilt": "Fabric",
+            "forge": "Forge",
+            "neoforge": "NeoForge",
+        }
+        target_loader_label = loader_map.get(loader, "Усі ядра")
+        l_idx = self.catalog_loader_combo.findText(target_loader_label)
+        if l_idx < 0 and target_loader_label != "Усі ядра":
+            self.catalog_loader_combo.addItem(target_loader_label)
+            l_idx = self.catalog_loader_combo.findText(target_loader_label)
+        self.catalog_loader_combo.setCurrentIndex(l_idx if l_idx >= 0 else 0)
+        self.catalog_loader_combo.blockSignals(False)
+
+    def _switch_mods_subtab(self, mode: str):
+        self._catalog_mode = mode
+        self.subtab_modpacks_btn.setProperty("active", mode == "modpack")
+        self.subtab_mods_btn.setProperty("active", mode == "mod")
+        self.subtab_installed_btn.setProperty("active", mode == "installed")
+
+        for b in (self.subtab_modpacks_btn, self.subtab_mods_btn, self.subtab_installed_btn):
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+        if mode == "installed":
+            self.mods_sub_stack.setCurrentIndex(1)
+            self._sync_installed_mods_ver_combo()
+        else:
+            self.mods_sub_stack.setCurrentIndex(0)
+            if mode == "mod":
+                self._apply_active_pack_filters_to_catalog()
+            else:
+                self.catalog_mc_combo.blockSignals(True)
+                self.catalog_mc_combo.setCurrentIndex(0)
+                self.catalog_mc_combo.blockSignals(False)
+                self.catalog_loader_combo.blockSignals(True)
+                self.catalog_loader_combo.setCurrentIndex(0)
+                self.catalog_loader_combo.blockSignals(False)
+            self._search_modrinth_catalog()
+
+    def _open_installed_mods_for_version(self, ver_id: str):
+        self._switch_page(2)
+        self._switch_mods_subtab("installed")
+        self._sync_installed_mods_ver_combo(preferred_ver=ver_id)
+
+    def _search_modrinth_catalog(self):
+        if not hasattr(self, "catalog_results_layout") or self._catalog_mode == "installed":
+            return
+
+        if self.modrinth_icon_worker is not None:
+            self.modrinth_icon_worker.cancel()
+            self.modrinth_icon_worker = None
+        self._catalog_icon_labels.clear()
+
+        while self.catalog_results_layout.count():
+            item = self.catalog_results_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        loading_lbl = QLabel("Завантаження каталогу Modrinth...")
+        loading_lbl.setAlignment(Qt.AlignCenter)
+        loading_lbl.setStyleSheet("padding: 36px; color: #38bdf8; font-size: 13px; font-weight: 600;")
+        self.catalog_results_layout.addWidget(loading_lbl)
+        self.catalog_results_layout.addStretch()
+
+        self.modrinth_search_worker = ModrinthSearchWorker(
+            query=self.catalog_search_input.text(),
+            project_type=self._catalog_mode,
+            mc_version=self.catalog_mc_combo.currentText(),
+            loader=self.catalog_loader_combo.currentText(),
+        )
+        self.modrinth_search_worker.results_ready.connect(self._on_modrinth_results)
+        self.modrinth_search_worker.start()
+
+    def _on_modrinth_results(self, hits: list, err: str):
+        if self.modrinth_icon_worker is not None:
+            self.modrinth_icon_worker.cancel()
+            self.modrinth_icon_worker = None
+        self._catalog_icon_labels.clear()
+
+        while self.catalog_results_layout.count():
+            item = self.catalog_results_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if err or not hits:
+            msg = err or "Нічого не знайдено. Спробуй інший запит або вибери «Усі версії»."
+            empty_lbl = QLabel(msg)
+            empty_lbl.setAlignment(Qt.AlignCenter)
+            empty_lbl.setWordWrap(True)
+            empty_lbl.setStyleSheet("padding: 36px; color: #7c8ba1; font-size: 13px;")
+            self.catalog_results_layout.addWidget(empty_lbl)
+            self.catalog_results_layout.addStretch()
+            return
+
+        is_pack = self._catalog_mode == "modpack"
+        icons_to_fetch: list[tuple[str, str]] = []
+
+        for hit in hits:
+            pid = hit.get("project_id", "")
+            icon_url = (hit.get("icon_url") or "").strip()
+
+            row = QFrame()
+            row.setObjectName("AccountRow")
+            r_layout = QHBoxLayout(row)
+            r_layout.setContentsMargins(14, 10, 14, 10)
+            r_layout.setSpacing(12)
+
+            icon_lbl = QLabel()
+            icon_lbl.setFixedSize(52, 52)
+            icon_lbl.setAlignment(Qt.AlignCenter)
+            badge_color = "#a855f7" if is_pack else "#38bdf8"
+
+            cached_bytes = self._icon_bytes_cache.get(pid)
+            pix = QPixmap()
+            if cached_bytes and pix.loadFromData(cached_bytes):
+                icon_lbl.setPixmap(pix.scaled(52, 52, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+                icon_lbl.setStyleSheet("border-radius: 10px; background-color: #090d16;")
+            else:
+                icon_lbl.setText("📦" if is_pack else "🧩")
+                icon_lbl.setStyleSheet(
+                    f"background-color: rgba(255,255,255,0.05); color: {badge_color}; "
+                    f"border: 1px solid {badge_color}; border-radius: 10px; font-size: 20px;"
+                )
+                if pid and icon_url:
+                    icons_to_fetch.append((pid, icon_url))
+
+            if pid:
+                self._catalog_icon_labels[pid] = icon_lbl
+            r_layout.addWidget(icon_lbl)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(3)
+
+            title_row = QHBoxLayout()
+            title_row.setSpacing(8)
+
+            kind_pill = QLabel("ЗБІРКА" if is_pack else "МОД")
+            kind_pill.setStyleSheet(
+                f"background-color: rgba(255,255,255,0.06); color: {badge_color}; "
+                f"border-radius: 5px; padding: 2px 6px; font-size: 10px; font-weight: 800;"
+            )
+            title_row.addWidget(kind_pill)
+
+            name_lbl = QLabel(hit.get("title", "Без назви"))
+            name_lbl.setStyleSheet("font-weight: 800; font-size: 15px; color: #ffffff;")
+            title_row.addWidget(name_lbl)
+
+            author = hit.get("author", "")
+            if author:
+                auth_lbl = QLabel(f"від {author}")
+                auth_lbl.setStyleSheet("font-size: 11px; color: #7c8ba1;")
+                title_row.addWidget(auth_lbl)
+
+            downloads = hit.get("downloads", 0)
+            dl_lbl = QLabel(f"⬇ {downloads:,}".replace(",", " "))
+            dl_lbl.setStyleSheet("font-size: 11px; color: #10b981; font-weight: 700;")
+            title_row.addWidget(dl_lbl)
+            title_row.addStretch()
+            info_col.addLayout(title_row)
+
+            desc_text = (hit.get("description") or "").replace("\n", " ")
+            if len(desc_text) > 125:
+                desc_text = desc_text[:125] + "..."
+            desc_lbl = QLabel(desc_text)
+            desc_lbl.setObjectName("Hint")
+            info_col.addWidget(desc_lbl)
+
+            cats = [c.capitalize() for c in hit.get("categories", []) if c.lower() in ("fabric", "forge", "neoforge", "quilt")]
+            vers = hit.get("versions", [])[-4:]
+            meta_lbl = QLabel(
+                f"Ядра: {', '.join(cats) or 'Універсально'}   ·   Версії MC: {', '.join(vers)}"
+            )
+            meta_lbl.setStyleSheet("font-size: 11px; color: #38bdf8;")
+            info_col.addWidget(meta_lbl)
+
+            r_layout.addLayout(info_col, stretch=1)
+
+            install_btn = QPushButton("⬇ Встановити збірку" if is_pack else "⬇ Встановити мод")
+            install_btn.setObjectName("InstallBtn")
+            install_btn.setCursor(Qt.PointingHandCursor)
+            install_btn.clicked.connect(lambda _, h=hit: self._on_open_install_dialog(h))
+            r_layout.addWidget(install_btn)
+
+            self.catalog_results_layout.addWidget(row)
+
+        self.catalog_results_layout.addStretch()
+
+        if icons_to_fetch:
+            self.modrinth_icon_worker = ModrinthIconFetchWorker(icons_to_fetch)
+            self.modrinth_icon_worker.icon_loaded.connect(self._on_catalog_icon_loaded)
+            self.modrinth_icon_worker.start()
+
+    def _on_catalog_icon_loaded(self, project_id: str, img_bytes: bytes):
+        self._icon_bytes_cache[project_id] = img_bytes
+        lbl = self._catalog_icon_labels.get(project_id)
+        if lbl is None:
+            return
+        try:
+            pix = QPixmap()
+            if pix.loadFromData(img_bytes):
+                lbl.setText("")
+                lbl.setPixmap(pix.scaled(52, 52, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+                lbl.setStyleSheet("border-radius: 10px; background-color: #090d16;")
+        except RuntimeError:
+            pass
+
+    def _on_open_install_dialog(self, hit: dict):
+        dlg = InstallProjectDialog(
+            parent=self,
+            project_hit=hit,
+            project_type=self._catalog_mode,
+            installed_versions=self.installed_versions,
+            version_aliases=self.config.get("version_aliases", {}),
+            active_version=self.config.get("version", ""),
+            filter_mc_ver=self.catalog_mc_combo.currentText(),
+            filter_loader=self.catalog_loader_combo.currentText(),
+        )
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        ver_obj = dlg.get_selected_version_obj()
+        if not ver_obj:
+            return
+
+        target_ver = dlg.get_target_version_id()
+        pref_mc = self.catalog_mc_combo.currentText()
+        if pref_mc == "Усі версії":
+            pref_mc = ""
+        pref_loader = self.catalog_loader_combo.currentText()
+        if pref_loader == "Усі ядра":
+            pref_loader = ""
+
+        self.loader_progress_bar.setValue(0)
+        self.loader_status_label.setText(f"Початок встановлення «{hit.get('title')}»...")
+
+        self.modrinth_install_worker = ModpackOrModInstallWorker(
+            project_title=hit.get("title", "Проєкт"),
+            project_type=self._catalog_mode,
+            version_obj=ver_obj,
+            target_version_id=target_ver,
+            preferred_mc_ver=pref_mc,
+            preferred_loader=pref_loader,
+            icon_url=hit.get("icon_url", ""),
+        )
+        self.modrinth_install_worker.status_changed.connect(self.loader_status_label.setText)
+        self.modrinth_install_worker.progress_changed.connect(self._on_loader_progress)
+        self.modrinth_install_worker.finished_install.connect(self._on_modrinth_install_finished)
+        self.modrinth_install_worker.start()
+
+    def _on_modrinth_install_finished(self, success: bool, message: str, installed_id: str, alias_name: str):
+        self.loader_status_label.setText(message)
+        if success:
+            self.loader_progress_bar.setValue(self.loader_progress_bar.maximum())
+            if installed_id:
+                self.config["version"] = installed_id
+                if alias_name:
+                    aliases = self.config.get("version_aliases", {})
+                    aliases[installed_id] = alias_name
+                    self.config["version_aliases"] = aliases
+                save_config(self.config)
+            self._load_versions()
+            StyledDialog.show_message(
+                self,
+                "Встановлення завершено!",
+                f"{message}\n\nЗбірку вже обрано для запуску на Головній сторінці.",
+                "success",
+            )
+        else:
+            StyledDialog.show_message(self, "Помилка встановлення", message, "warning")
+
+    # === ЛОГІКА ПІД-ВКЛАДКИ «ВСТАНОВЛЕНІ У ЗБІРЦІ» ===
+
+    def _sync_installed_mods_ver_combo(self, preferred_ver: str = ""):
+        if not hasattr(self, "installed_mods_ver_combo"):
+            return
+        target = preferred_ver or self.installed_mods_ver_combo.currentData() or self.config.get("version", "")
+        candidates = sorted(self.installed_versions, reverse=True)
+        if target and target not in candidates:
+            candidates.insert(0, target)
+
+        self.installed_mods_ver_combo.blockSignals(True)
+        self.installed_mods_ver_combo.clear()
+        sel_idx = 0
+        for idx, vid in enumerate(candidates):
+            disp = self._get_version_display_name(vid)
+            lbl = f"{disp} ({vid})" if disp != vid else vid
+            self.installed_mods_ver_combo.addItem(lbl, userData=vid)
+            if vid == target:
+                sel_idx = idx
+        self.installed_mods_ver_combo.setCurrentIndex(sel_idx)
+        self.installed_mods_ver_combo.blockSignals(False)
+        self._refresh_installed_mods_list()
+
+    def _on_add_local_mods_clicked(self):
+        ver_id = self.installed_mods_ver_combo.currentData() or self.config.get("version", "1.20.4")
+        files, _ = QFileDialog.getOpenFileNames(
+            self, f"Додати .jar моди у {ver_id}", "", "Моди Minecraft (*.jar *.jar.disabled)"
+        )
+        if files:
+            add_mod_files_to_version(ver_id, files)
+            self._refresh_installed_mods_list()
+
+    def _refresh_installed_mods_list(self):
+        if not hasattr(self, "installed_mods_list_layout"):
+            return
+        while self.installed_mods_list_layout.count():
+            item = self.installed_mods_list_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        ver_id = self.installed_mods_ver_combo.currentData() or self.config.get("version", "1.20.4")
+        query = self.installed_mods_search.text().strip().lower()
+        mods = list_mods_for_version(ver_id)
+
+        shown = 0
+        for mod in mods:
+            if query and query not in mod["name"].lower() and query not in mod["filename"].lower():
+                continue
+            shown += 1
+            enabled = mod["enabled"]
+
+            row = QFrame()
+            row.setObjectName("AccountRow")
+            row.setProperty("selected", enabled)
+            r_layout = QHBoxLayout(row)
+            r_layout.setContentsMargins(14, 9, 14, 9)
+            r_layout.setSpacing(12)
+
+            icon_lbl = QLabel()
+            icon_lbl.setFixedSize(36, 36)
+            icon_lbl.setAlignment(Qt.AlignCenter)
+            pix = QPixmap()
+            if mod["icon_bytes"] and pix.loadFromData(mod["icon_bytes"]):
+                icon_lbl.setPixmap(pix.scaled(36, 36, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                icon_lbl.setStyleSheet("border-radius: 8px; background-color: #090d16;")
+            else:
+                icon_lbl.setText("🧩" if enabled else "💤")
+                icon_lbl.setStyleSheet("background-color: rgba(56, 189, 248, 0.14); border-radius: 8px; font-size: 16px;")
+            r_layout.addWidget(icon_lbl)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(2)
+            name_lbl = QLabel(f"{mod['name']}  {('v' + mod['mod_version']) if mod['mod_version'] else ''}")
+            name_lbl.setStyleSheet(
+                "font-weight: 700; font-size: 14px; color: #ffffff;" if enabled else "font-weight: 600; font-size: 14px; color: #64748b;"
+            )
+            info_col.addWidget(name_lbl)
+
+            meta_lbl = QLabel(f"{mod['filename']}  ·  {mod['size_kb']} КБ")
+            meta_lbl.setObjectName("Hint")
+            info_col.addWidget(meta_lbl)
+            r_layout.addLayout(info_col, stretch=1)
+
+            toggle_btn = QPushButton("✓ Увімкнено" if enabled else "○ Вимкнено")
+            toggle_btn.setCursor(Qt.PointingHandCursor)
+            toggle_btn.setFixedWidth(112)
+            toggle_btn.setStyleSheet(
+                "background-color: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); border-radius: 8px; padding: 6px; font-size: 12px; font-weight: 700;"
+                if enabled
+                else "background-color: rgba(30, 41, 59, 0.65); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 8px; padding: 6px; font-size: 12px;"
+            )
+            toggle_btn.clicked.connect(lambda _, p=mod["path"]: (toggle_mod_state(p), self._refresh_installed_mods_list()))
+            r_layout.addWidget(toggle_btn)
+
+            del_btn = QPushButton("🗑")
+            del_btn.setObjectName("DangerBtn")
+            del_btn.setCursor(Qt.PointingHandCursor)
+            del_btn.clicked.connect(lambda _, p=mod["path"]: (delete_mod_file(p), self._refresh_installed_mods_list()))
+            r_layout.addWidget(del_btn)
+
+            self.installed_mods_list_layout.addWidget(row)
+
+        if shown == 0:
+            empty_lbl = QLabel("У цій збірці поки немає модів. Встанови їх у вкладці «Окремі моди» або «Готові збірки».")
+            empty_lbl.setObjectName("Hint")
+            empty_lbl.setAlignment(Qt.AlignCenter)
+            empty_lbl.setStyleSheet("padding: 32px; color: #7c8ba1;")
+            self.installed_mods_list_layout.addWidget(empty_lbl)
+
+        self.installed_mods_list_layout.addStretch()
+
+    def _fetch_loader_builds_for_mc(self, mc_ver: str):
+        clean_mc = mc_ver.strip()
+        if not clean_mc or not hasattr(self, "fabric_version_combo"):
+            return
+
+        self.fabric_version_combo.clear()
+        self.fabric_version_combo.addItem("Завантаження...")
+        self.forge_version_combo.clear()
+        self.forge_version_combo.addItem("Завантаження...")
+
+        self.loader_versions_worker = LoaderVersionsFetchWorker(clean_mc)
+        self.loader_versions_worker.loaders_fetched.connect(self._on_loader_builds_fetched)
+        self.loader_versions_worker.start()
+
+    def _on_loader_builds_fetched(self, mc_ver: str, fabric_list: list, forge_list: list):
+        if mc_ver != self.loader_mc_version_combo.currentText().strip():
+            return
+
+        self.fabric_version_combo.clear()
+        self.fabric_version_combo.addItem("Автоматично (остання)")
+        if fabric_list:
+            self.fabric_version_combo.addItems(fabric_list)
+
+        self.forge_version_combo.clear()
+        self.forge_version_combo.addItem("Автоматично (рекомендована)")
+        if forge_list:
+            self.forge_version_combo.addItems(forge_list)
+
+    def _on_install_loader(self, loader_type: str):
+        mc_ver = self.loader_mc_version_combo.currentText().strip()
+        if not mc_ver:
+            return
+
+        selected_build = ""
+        if loader_type == "fabric":
+            selected_build = self.fabric_version_combo.currentText().strip()
+        elif loader_type == "forge":
+            selected_build = self.forge_version_combo.currentText().strip()
+
+        for btn in self.loader_buttons:
+            btn.setEnabled(False)
+        self.loader_progress_bar.setValue(0)
+        self.loader_status_label.setText(f"Встановлення ядра {loader_type.upper()} для {mc_ver}...")
+
+        self.loader_worker = ModLoaderInstallWorker(
+            loader_type=loader_type,
+            mc_version=mc_ver,
+            loader_version=selected_build,
+        )
+        self.loader_worker.status_changed.connect(self.loader_status_label.setText)
+        self.loader_worker.progress_changed.connect(self._on_loader_progress)
+        self.loader_worker.install_finished.connect(self._on_loader_finished)
+        self.loader_worker.start()
+
+    def _on_loader_progress(self, value: int, maximum: int):
+        self.loader_progress_bar.setMaximum(maximum)
+        self.loader_progress_bar.setValue(value)
+
+    def _on_loader_finished(self, success: bool, message: str, installed_id: str):
+        for btn in self.loader_buttons:
+            btn.setEnabled(True)
+        self.loader_status_label.setText(message)
+
+        if success:
+            self.loader_progress_bar.setValue(self.loader_progress_bar.maximum())
+            if installed_id:
+                self.config["version"] = installed_id
+                save_config(self.config)
+            self._load_versions()
+            StyledDialog.show_message(self, "Готово!", message, "success")
+        else:
+            StyledDialog.show_message(self, "Помилка встановлення", message, "warning")
+
+    # === 3. СТОРІНКА НАЛАШТУВАНЬ ===
+
+    def _build_settings_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Page")
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(28, 22, 28, 24)
+        outer.setSpacing(14)
+
+        title = QLabel("Налаштування та акаунти")
+        title.setObjectName("SectionTitle")
+        outer.addWidget(title)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll_content = QWidget()
+        scroll_content.setObjectName("ScrollContent")
+        layout = QVBoxLayout(scroll_content)
+        layout.setContentsMargins(0, 0, 6, 0)
+        layout.setSpacing(16)
+
+        acc_card = QFrame()
+        acc_card.setObjectName("GlassCard")
+        acc_layout = QVBoxLayout(acc_card)
+        acc_layout.setContentsMargins(22, 20, 22, 20)
+        acc_layout.setSpacing(12)
+
+        acc_top_row = QHBoxLayout()
+        acc_title = QLabel("АКАУНТИ (ЛІЦЕНЗІЯ MICROSOFT ТА ОФЛАЙН-ПРОФІЛІ)")
+        acc_title.setStyleSheet("font-size: 12px; font-weight: 800; color: #38bdf8; letter-spacing: 1px;")
+        acc_top_row.addWidget(acc_title)
+        acc_top_row.addStretch()
+
+        self.ms_login_btn = QPushButton("🪟  Увійти через Microsoft")
+        self.ms_login_btn.setObjectName("MsLoginBtn")
+        self.ms_login_btn.setCursor(Qt.PointingHandCursor)
+        self.ms_login_btn.clicked.connect(self._start_microsoft_login)
+        acc_top_row.addWidget(self.ms_login_btn)
+
+        acc_layout.addLayout(acc_top_row)
+
+        create_row = QHBoxLayout()
+        create_row.setSpacing(10)
+
+        self.new_acc_input = QLineEdit()
+        self.new_acc_input.setPlaceholderText("Введи нікнейм для нового офлайн-акаунту...")
+        self.new_acc_input.returnPressed.connect(self._create_offline_account)
+        create_row.addWidget(self.new_acc_input, stretch=3)
+
+        self.pick_new_skin_btn = QPushButton("🖼 Скін (.png)")
+        self.pick_new_skin_btn.setObjectName("SecondaryBtn")
+        self.pick_new_skin_btn.setCursor(Qt.PointingHandCursor)
+        self.pick_new_skin_btn.clicked.connect(self._pick_new_account_skin)
+        create_row.addWidget(self.pick_new_skin_btn)
+
+        create_btn = QPushButton("+ Створити офлайн")
+        create_btn.setObjectName("InstallBtn")
+        create_btn.setCursor(Qt.PointingHandCursor)
+        create_btn.clicked.connect(self._create_offline_account)
+        create_row.addWidget(create_btn)
+
+        acc_layout.addLayout(create_row)
+
+        self.accounts_list_layout = QVBoxLayout()
+        self.accounts_list_layout.setSpacing(8)
+        acc_layout.addLayout(self.accounts_list_layout)
+
+        layout.addWidget(acc_card)
+
+        game_card = QFrame()
+        game_card.setObjectName("GlassCard")
+        game_layout = QVBoxLayout(game_card)
+        game_layout.setContentsMargins(22, 20, 22, 20)
+        game_layout.setSpacing(14)
+
+        max_ram = get_system_ram_gb()
+        current_ram = min(self.config.get("ram_gb", 4), max_ram)
+
+        ram_top = QHBoxLayout()
+        self.ram_label = QLabel(f"Виділена оперативна пам'ять (ОЗУ) — доступно {max_ram} ГБ:")
+        self.ram_label.setStyleSheet("font-weight: 700; font-size: 15px; color: #ffffff;")
+        ram_top.addWidget(self.ram_label)
+        ram_top.addStretch()
+
+        self.ram_spinbox = QSpinBox()
+        self.ram_spinbox.setMinimum(1)
+        self.ram_spinbox.setMaximum(max_ram)
+        self.ram_spinbox.setValue(current_ram)
+        self.ram_spinbox.setSuffix(" ГБ")
+        self.ram_spinbox.setFixedWidth(115)
+        self.ram_spinbox.valueChanged.connect(self._on_ram_spinbox_changed)
+        ram_top.addWidget(self.ram_spinbox)
+
+        game_layout.addLayout(ram_top)
+
+        self.ram_slider = QSlider(Qt.Horizontal)
+        self.ram_slider.setMinimum(1)
+        self.ram_slider.setMaximum(max_ram)
+        self.ram_slider.setValue(current_ram)
+        self.ram_slider.valueChanged.connect(self._on_ram_slider_changed)
+        game_layout.addWidget(self.ram_slider)
+
+        layout.addWidget(game_card)
+        layout.addStretch()
+
+        scroll.setWidget(scroll_content)
+        outer.addWidget(scroll)
+        return page
+
+    # === ЛОГІКА ОЗУ ТА АКАУНТІВ (MICROSOFT + ОФЛАЙН) ===
+
+    def _on_ram_slider_changed(self, value: int):
+        self.ram_spinbox.blockSignals(True)
+        self.ram_spinbox.setValue(value)
+        self.ram_spinbox.blockSignals(False)
+        self.config["ram_gb"] = value
+        save_config(self.config)
+
+    def _on_ram_spinbox_changed(self, value: int):
+        self.ram_slider.blockSignals(True)
+        self.ram_slider.setValue(value)
+        self.ram_slider.blockSignals(False)
+        self.config["ram_gb"] = value
+        save_config(self.config)
+
+    def _start_microsoft_login(self):
+        if self.ms_login_worker is not None and self.ms_login_worker.isRunning():
+            return
+        self.ms_login_btn.setEnabled(False)
+        self.ms_login_btn.setText("⏳ Очікування входу у браузері...")
+        self.ms_login_worker = MicrosoftLoginWorker()
+        self.ms_login_worker.status_changed.connect(self.status_label.setText)
+        self.ms_login_worker.login_finished.connect(self._on_microsoft_login_finished)
+        self.ms_login_worker.start()
+
+    def _on_microsoft_login_finished(self, success: bool, message: str, account_entry: dict):
+        self.ms_login_btn.setEnabled(True)
+        self.ms_login_btn.setText("🪟  Увійти через Microsoft")
+        self.status_label.setText(message)
+
+        if not success:
+            StyledDialog.show_message(self, "Авторизація Microsoft", message, "warning")
+            return
+
+        accounts = self.config.get("accounts", [])
+        accounts = [a for a in accounts if a.get("uuid") != account_entry["uuid"]]
+        accounts.append(account_entry)
+
+        self.config["accounts"] = accounts
+        self.config["username"] = account_entry["username"]
+        self.config["account_type"] = "microsoft"
+        self.config["account_uuid"] = account_entry["uuid"]
+        self.config["custom_skin_path"] = ""
+        save_config(self.config)
+
+        self._sync_accounts_ui()
+        self._refresh_skin_preview()
+        StyledDialog.show_message(self, "Ліцензійний вхід", message, "success")
+
+    def _pick_new_account_skin(self):
+        file_path, _ = QFileDialog.getOpenFileName(self, "Оберіть скін", "", "Зображення PNG (*.png)")
+        if file_path:
+            stored = import_skin_to_storage(file_path)
+            self._new_account_skin_path = stored or file_path
+            self.pick_new_skin_btn.setText(f"✓ {Path(file_path).name[:14]}")
+
+    def _create_offline_account(self):
+        raw_nick = self.new_acc_input.text().strip()
+        if len(raw_nick) < 3 or len(raw_nick) > 16 or " " in raw_nick:
+            StyledDialog.show_message(self, "Некоректний нікнейм", "Від 3 до 16 символів без пробілів.", "warning")
+            return
+
+        accounts = self.config.get("accounts", [])
+        if any(
+            acc["username"].lower() == raw_nick.lower() and acc.get("type", "offline") == "offline"
+            for acc in accounts
+        ):
+            StyledDialog.show_message(self, "Акаунт вже існує", f"Офлайн-акаунт «{raw_nick}» вже створено.", "info")
+            return
+
+        new_acc = make_offline_account(raw_nick, self._new_account_skin_path)
+        accounts.append(new_acc)
+        self.config["accounts"] = accounts
+        self.config["username"] = new_acc["username"]
+        self.config["account_type"] = "offline"
+        self.config["account_uuid"] = new_acc["uuid"]
+        self.config["custom_skin_path"] = new_acc["skin_path"]
+        save_config(self.config)
+
+        self.new_acc_input.clear()
+        self._new_account_skin_path = ""
+        self.pick_new_skin_btn.setText("🖼 Скін (.png)")
+        self._sync_accounts_ui()
+        self._refresh_skin_preview()
+
+    def _select_account(self, account_uuid: str):
+        accounts = self.config.get("accounts", [])
+        target = next((a for a in accounts if a.get("uuid") == account_uuid), None)
+        if not target:
+            return
+        self.config["username"] = target["username"]
+        self.config["account_type"] = target.get("type", "offline")
+        self.config["account_uuid"] = target.get("uuid", "")
+        self.config["custom_skin_path"] = target.get("skin_path", "")
+        save_config(self.config)
+        self._sync_accounts_ui()
+        self._refresh_skin_preview()
+
+    def _delete_account(self, account_uuid: str):
+        accounts = self.config.get("accounts", [])
+        if len(accounts) <= 1:
+            return
+
+        target = next((a for a in accounts if a.get("uuid") == account_uuid), None)
+        if target and target.get("type") == "microsoft":
+            delete_ms_tokens(account_uuid)
+
+        accounts = [a for a in accounts if a.get("uuid") != account_uuid]
+        self.config["accounts"] = accounts
+        if self.config.get("account_uuid") == account_uuid or not any(
+            a.get("username") == self.config.get("username") for a in accounts
+        ):
+            first = accounts[0]
+            self.config["username"] = first["username"]
+            self.config["account_type"] = first.get("type", "offline")
+            self.config["account_uuid"] = first.get("uuid", "")
+            self.config["custom_skin_path"] = first.get("skin_path", "")
+        save_config(self.config)
+        self._sync_accounts_ui()
+        self._refresh_skin_preview()
+
+    def _sync_accounts_ui(self):
+        accounts = self.config.get("accounts", [])
+        active_name = self.config.get("username", "Player")
+        active_uuid = self.config.get("account_uuid", "")
+        active_type = self.config.get("account_type", "offline")
+
+        self.welcome_label.setText(f"З поверненням, {active_name}!")
+        self.skin_nick_label.setText(active_name)
+        self.side_nick_label.setText(active_name)
+        self.avatar_badge.setText(self._get_initial(active_name))
+        self.reset_skin_btn.setVisible(bool(self.config.get("custom_skin_path")))
+
+        if active_type == "microsoft":
+            self.side_acc_type_label.setText("● Ліцензія Microsoft")
+            self.side_acc_type_label.setStyleSheet("font-size: 11px; color: #10b981; font-weight: 700; border: none;")
+            self.skin_acc_badge_lbl.setText("ЛІЦЕНЗІЯ MICROSOFT")
+            self.skin_acc_badge_lbl.setStyleSheet("font-size: 9px; font-weight: 800; color: #10b981; letter-spacing: 1px; border: none;")
+        else:
+            self.side_acc_type_label.setText("● Офлайн акаунт")
+            self.side_acc_type_label.setStyleSheet("font-size: 11px; color: #38bdf8; border: none;")
+            self.skin_acc_badge_lbl.setText("АКТИВНИЙ АКАУНТ")
+            self.skin_acc_badge_lbl.setStyleSheet("font-size: 9px; font-weight: 800; color: #38bdf8; letter-spacing: 1px; border: none;")
+
+        while self.accounts_list_layout.count():
+            item = self.accounts_list_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        for acc in accounts:
+            acc_uuid = acc.get("uuid", "")
+            acc_type = acc.get("type", "offline")
+            is_active = (acc_uuid == active_uuid) if active_uuid else (acc["username"] == active_name)
+
+            row = QFrame()
+            row.setObjectName("AccountRow")
+            row.setProperty("selected", is_active)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(14, 10, 14, 10)
+            row_layout.setSpacing(12)
+
+            badge = QLabel(self._get_initial(acc["username"]))
+            badge.setFixedSize(34, 34)
+            badge.setAlignment(Qt.AlignCenter)
+            if acc_type == "microsoft":
+                badge_bg = "#059669" if is_active else "#064e3b"
+                badge_fg = "#ffffff" if is_active else "#34d399"
+            else:
+                badge_bg = "#0284c7" if is_active else "#1e293b"
+                badge_fg = "#ffffff" if is_active else "#94a3b8"
+            badge.setStyleSheet(
+                f"background-color: {badge_bg}; color: {badge_fg}; font-weight: 800; border-radius: 9px;"
+            )
+            row_layout.addWidget(badge)
+
+            info_col = QVBoxLayout()
+            info_col.setSpacing(2)
+
+            type_tag = "🪟 Microsoft" if acc_type == "microsoft" else "Офлайн"
+            name_lbl = QLabel(f"{acc['username']}   [{type_tag}]   {'✓ Активний' if is_active else ''}")
+            name_lbl.setStyleSheet(
+                "font-weight: 700; color: #38bdf8;" if is_active else "font-weight: 600; color: #f1f5f9;"
+            )
+            info_col.addWidget(name_lbl)
+
+            uuid_short = acc_uuid[:18]
+            skin_info = (
+                f"Скін: {Path(acc['skin_path']).name}"
+                if acc.get("skin_path")
+                else ("Ліцензійний скін" if acc_type == "microsoft" else "Скін: за нікнеймом")
+            )
+            meta_lbl = QLabel(f"UUID: {uuid_short}...  |  {skin_info}")
+            meta_lbl.setObjectName("Hint")
+            info_col.addWidget(meta_lbl)
+            row_layout.addLayout(info_col)
+            row_layout.addStretch()
+
+            if not is_active:
+                use_btn = QPushButton("Обрати")
+                use_btn.setObjectName("SecondaryBtn")
+                use_btn.setCursor(Qt.PointingHandCursor)
+                use_btn.clicked.connect(lambda _, u=acc_uuid: self._select_account(u))
+                row_layout.addWidget(use_btn)
+
+            del_btn = QPushButton("Видалити")
+            del_btn.setObjectName("DangerBtn")
+            del_btn.setCursor(Qt.PointingHandCursor)
+            del_btn.clicked.connect(lambda _, u=acc_uuid: self._delete_account(u))
+            row_layout.addWidget(del_btn)
+
+            self.accounts_list_layout.addWidget(row)
+
+    def _refresh_skin_preview(self):
+        username = self.config.get("username", "Steve")
+        custom_path = self.config.get("custom_skin_path", "")
+        if custom_path and not Path(custom_path).exists():
+            custom_path = ""
+            self.config["custom_skin_path"] = ""
+            save_config(self.config)
+
+        self.skin_status_label.setText("Оновлення...")
+        self.skin_worker = SkinFetchWorker(username=username, custom_skin_path=custom_path)
+        self.skin_worker.skin_loaded.connect(self._on_skin_loaded)
+        self.skin_worker.start()
+
+    def _on_skin_loaded(self, pixmap: QPixmap, status_text: str):
+        self.skin_status_label.setText(status_text)
+        if not pixmap.isNull():
+            self.skin_image_label.setPixmap(pixmap)
+        else:
+            self.skin_image_label.setText("Скін недоступний")
+
+    def _choose_custom_skin(self):
+        file_path, _ = QFileDialog.getOpenFileName(self, "Оберіть скін", "", "Зображення PNG (*.png)")
+        if file_path:
+            stored_path = import_skin_to_storage(file_path) or file_path
+            active_uuid = self.config.get("account_uuid")
+            for acc in self.config.get("accounts", []):
+                if acc.get("uuid") == active_uuid:
+                    acc["skin_path"] = stored_path
+            self.config["custom_skin_path"] = stored_path
+            save_config(self.config)
+            self._sync_accounts_ui()
+            self._refresh_skin_preview()
+
+    def _reset_custom_skin(self):
+        active_uuid = self.config.get("account_uuid")
+        for acc in self.config.get("accounts", []):
+            if acc.get("uuid") == active_uuid:
+                acc["skin_path"] = ""
+        self.config["custom_skin_path"] = ""
+        save_config(self.config)
+        self._sync_accounts_ui()
+        self._refresh_skin_preview()
+
+    def _open_game_folder(self):
+        GAME_DIR.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(GAME_DIR)))
+
+    def _open_mods_folder(self, version_id: str = ""):
+        target_ver = version_id or self.config.get("version", "")
+        instance_dir = get_version_game_dir(target_ver)
+        mods_dir = instance_dir / "mods"
+        mods_dir.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(mods_dir)))
+
+    def _switch_page(self, index: int):
+        self.stack.setCurrentIndex(index)
+        for i, btn in enumerate(self.nav_buttons):
+            btn.setProperty("active", i == index)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        if index == 2:
+            if self._catalog_mode == "installed":
+                self._sync_installed_mods_ver_combo()
+            elif self._catalog_mode == "mod":
+                self._apply_active_pack_filters_to_catalog()
+                self._search_modrinth_catalog()
+
+    def _load_versions(self):
+        include_snapshots = getattr(self, "snapshots_cb", None) and self.snapshots_cb.isChecked()
+        self.version_worker = VersionFetchWorker(include_snapshots=include_snapshots)
+        self.version_worker.versions_loaded.connect(self._on_versions_loaded)
+        self.version_worker.start()
+
+    def _rebuild_version_combo(self):
+        saved = self.config.get("version", "1.20.4")
+        self.version_combo.blockSignals(True)
+        self.version_combo.clear()
+
+        target_index = 0
+        for idx, ver in enumerate(self.all_versions_cache):
+            display = self._get_version_display_name(ver)
+            label = f"{display}   ✓ встановлено" if ver in self.installed_versions else display
+            self.version_combo.addItem(label, userData=ver)
+            if ver == saved:
+                target_index = idx
+
+        self.version_combo.setCurrentIndex(target_index)
+        self.version_combo.blockSignals(False)
+
+    def _on_version_combo_changed(self, index: int):
+        ver = self.version_combo.itemData(index)
+        if ver:
+            self.config["version"] = ver
+            save_config(self.config)
+            self._refresh_installed_versions_manager()
+            self._refresh_servers_list()
+            self._sync_installed_mods_ver_combo(preferred_ver=ver)
+            if self._catalog_mode == "mod":
+                self._apply_active_pack_filters_to_catalog()
+                self._search_modrinth_catalog()
+
+    def _on_versions_loaded(self, versions: list, installed: set):
+        self.installed_versions = installed
+        self.all_versions_cache = versions
+        self._rebuild_version_combo()
+        self._refresh_installed_versions_manager()
+        self._refresh_servers_list()
+        self._sync_installed_mods_ver_combo()
+
+        vanilla_releases = [
+            ver
+            for ver in versions
+            if not any(tag in ver.lower() for tag in ("fabric", "forge", "optifine", "w", "pre", "rc"))
+        ]
+
+        if vanilla_releases and hasattr(self, "loader_mc_version_combo"):
+            current_loader_ver = self.loader_mc_version_combo.currentText()
+            self.loader_mc_version_combo.blockSignals(True)
+            self.loader_mc_version_combo.clear()
+            self.loader_mc_version_combo.addItems(vanilla_releases[:40])
+            l_idx = self.loader_mc_version_combo.findText(current_loader_ver)
+            if l_idx >= 0:
+                self.loader_mc_version_combo.setCurrentIndex(l_idx)
+            self.loader_mc_version_combo.blockSignals(False)
+            self._fetch_loader_builds_for_mc(self.loader_mc_version_combo.currentText())
+
+    def _get_selected_version(self) -> str:
+        data = self.version_combo.currentData()
+        if data:
+            return data
+        return self.version_combo.currentText().split()[0]
+
+    def _save_current_settings(self):
+        self.config["version"] = self._get_selected_version()
+        self.config["ram_gb"] = self.ram_slider.value()
+        save_config(self.config)
+
+    # === ЗАПУСК ТА ЗУПИНКА ГРИ ===
+
+    def _set_game_running_state(self, running: bool):
+        self._is_game_running = running
+        self.version_combo.setEnabled(not running)
+        self.snapshots_cb.setEnabled(not running)
+
+        if running:
+            self.play_btn.setObjectName("StopBtn")
+            self.play_btn.setText("⏹  ЗУПИНИТИ")
+            self._add_glow(self.play_btn, "#ef4444", blur=30)
+        else:
+            self.play_btn.setObjectName("PlayBtn")
+            self.play_btn.setText("▶  ГРАТИ")
+            self._add_glow(self.play_btn, "#10b981", blur=30)
+
+        self.play_btn.style().unpolish(self.play_btn)
+        self.play_btn.style().polish(self.play_btn)
+        self._refresh_installed_versions_manager()
+
+    def _show_engine_splash(self, version_label: str):
+        self._close_engine_splash()
+        self.splash_window = EngineSplashWindow(self, version_label)
+        center_pt = self.frameGeometry().center()
+        self.splash_window.move(
+            center_pt.x() - self.splash_window.width() // 2,
+            center_pt.y() - self.splash_window.height() // 2,
+        )
+        self.splash_window.show()
+
+    def _close_engine_splash(self):
+        if self.splash_window is not None:
+            self.splash_window.close()
+            self.splash_window.deleteLater()
+            self.splash_window = None
+
+    def _on_play_or_stop_clicked(self):
+        if self._is_game_running:
+            self.status_label.setText("Зупинка процесу Minecraft...")
+            self._close_engine_splash()
+            if self.launch_worker is not None:
+                self.launch_worker.request_stop()
+            return
+
+        self._save_current_settings()
+        self._set_game_running_state(True)
+        self.progress_bar.setValue(0)
+        self.percent_label.setText("0%")
+
+        ver_id = self.config["version"]
+        display_ver = self._get_version_display_name(ver_id)
+        self._show_engine_splash(display_ver)
+
+        self.launch_worker = GameLaunchWorker(
+            username=self.config["username"],
+            version=ver_id,
+            ram_gb=self.config["ram_gb"],
+            custom_skin_path=self.config.get("custom_skin_path", ""),
+            server_ip="",
+            account_type=self.config.get("account_type", "offline"),
+            account_uuid=self.config.get("account_uuid", ""),
+        )
+        self.launch_worker.status_changed.connect(self._on_launch_status)
+        self.launch_worker.progress_changed.connect(self._on_progress)
+        self.launch_worker.engine_ready.connect(self._on_engine_ready)
+        self.launch_worker.game_exited.connect(self._on_game_exited)
+        self.launch_worker.start()
+
+    def _on_launch_status(self, text: str):
+        self.status_label.setText(text)
+        if self.splash_window is not None:
+            self.splash_window.update_status(text)
+
+    def _on_progress(self, value: int, maximum: int):
+        self.progress_bar.setMaximum(maximum)
+        self.progress_bar.setValue(value)
+        percent = int((value / max(1, maximum)) * 100)
+        self.percent_label.setText(f"{percent}%")
+        if self.splash_window is not None:
+            self.splash_window.update_progress(value, maximum)
+
+    def _on_engine_ready(self):
+        self.percent_label.setText("100%")
+        self.progress_bar.setValue(self.progress_bar.maximum())
+        self._close_engine_splash()
+
+    def _on_game_exited(self, clean_exit: bool, message: str):
+        self._close_engine_splash()
+        self._set_game_running_state(False)
+        self.status_label.setText(message)
+        self.launch_worker = None
+
+        if clean_exit:
+            self.percent_label.setText("")
+            self.progress_bar.setValue(0)
+            self._load_versions()
+        else:
+            self.percent_label.setText("")
+            self.progress_bar.setValue(0)
+            if "Помилка запуску" in message:
+                StyledDialog.show_message(self, "Помилка запуску", message, "error")
+
+    def closeEvent(self, event):
+        if self.server_ping_worker is not None:
+            self.server_ping_worker.cancel()
+        if self.modrinth_icon_worker is not None:
+            self.modrinth_icon_worker.cancel()
+        if self.ms_login_worker is not None:
+            self.ms_login_worker.cancel()
+        self._close_engine_splash()
+        super().closeEvent(event)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyleSheet(STYLESHEET)
+    window = LauncherWindow()
+    window.show()
+    sys.exit(app.exec_())
