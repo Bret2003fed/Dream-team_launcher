@@ -58,7 +58,6 @@ class LocalSkinServer:
             except Exception:
                 pass
 
-        # Якщо локальний файл не задано — пробуємо завантажити скін за нікнеймом
         for url in (
             f"https://minotar.net/skin/{self.username}",
             f"https://mc-heads.net/skin/{self.username}",
@@ -91,7 +90,6 @@ class LocalSkinServer:
             def do_GET(self):
                 path = self.path.split("?")[0]
 
-                # Метадані Yggdrasil API для authlib-injector
                 if path in ("/", "/api"):
                     self._send_json(
                         {
@@ -105,7 +103,6 @@ class LocalSkinServer:
                     )
                     return
 
-                # Профіль гравця з текстурою скіна
                 if path.startswith("/sessionserver/session/minecraft/profile/"):
                     uid = path.rsplit("/", 1)[-1]
                     props = []
@@ -135,7 +132,6 @@ class LocalSkinServer:
                     )
                     return
 
-                # Віддача самого PNG-файлу скіна
                 if path.startswith("/textures/") and parent.skin_bytes:
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
@@ -206,21 +202,17 @@ def render_minecraft_skin_preview(skin_img: QImage) -> QPixmap:
     painter = QPainter(canvas)
     painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
 
-    # Голова + шолом
     painter.drawImage(4 * scale, 0, crop(8, 8, 8, 8))
     painter.drawImage(4 * scale, 0, crop(40, 8, 8, 8))
 
-    # Тулуб + куртка
     painter.drawImage(4 * scale, 8 * scale, crop(20, 20, 8, 12))
     if is_modern:
         painter.drawImage(4 * scale, 8 * scale, crop(20, 36, 8, 12))
 
-    # Права рука
     painter.drawImage(0, 8 * scale, crop(44, 20, 4, 12))
     if is_modern:
         painter.drawImage(0, 8 * scale, crop(44, 36, 4, 12))
 
-    # Ліва рука
     if is_modern:
         painter.drawImage(12 * scale, 8 * scale, crop(36, 52, 4, 12))
         painter.drawImage(12 * scale, 8 * scale, crop(52, 52, 4, 12))
@@ -228,12 +220,10 @@ def render_minecraft_skin_preview(skin_img: QImage) -> QPixmap:
         arm_mirrored = crop(44, 20, 4, 12).mirrored(True, False)
         painter.drawImage(12 * scale, 8 * scale, arm_mirrored)
 
-    # Права нога
     painter.drawImage(4 * scale, 20 * scale, crop(4, 20, 4, 12))
     if is_modern:
         painter.drawImage(4 * scale, 20 * scale, crop(4, 36, 4, 12))
 
-    # Ліва нога
     if is_modern:
         painter.drawImage(8 * scale, 20 * scale, crop(20, 52, 4, 12))
         painter.drawImage(8 * scale, 20 * scale, crop(4, 52, 4, 12))
@@ -248,25 +238,32 @@ def render_minecraft_skin_preview(skin_img: QImage) -> QPixmap:
 
 
 class SkinFetchWorker(QThread):
+    """Завантажує розгортку текстури скіна та генерує як 2D прев'ю, так і сирий QImage для 3D."""
+
     skin_loaded = pyqtSignal(QPixmap, str)
+    skin_texture_loaded = pyqtSignal(QImage, str)
 
     def __init__(self, username: str, custom_skin_path: str = ""):
         super().__init__()
         self.username = username.strip() or "Steve"
         self.custom_skin_path = custom_skin_path.strip()
 
+    def _emit_from_image(self, img: QImage, label: str):
+        pixmap = render_minecraft_skin_preview(img)
+        self.skin_loaded.emit(pixmap, label)
+        self.skin_texture_loaded.emit(img, label)
+
     def run(self):
         if self.custom_skin_path and Path(self.custom_skin_path).exists():
             img = QImage(self.custom_skin_path)
-            pixmap = render_minecraft_skin_preview(img)
-            if not pixmap.isNull():
-                self.skin_loaded.emit(pixmap, "Власний локальний скін")
+            if not img.isNull():
+                self._emit_from_image(img, "Власний локальний скін")
                 return
 
         urls = [
-            (f"https://mc-heads.net/body/{self.username}/160", "Скін за нікнеймом"),
-            (f"https://minotar.net/armor/body/{self.username}/160.png", "Скін за нікнеймом"),
-            ("https://mc-heads.net/body/Steve/160", "Стандартний скін (Steve)"),
+            (f"https://minotar.net/skin/{self.username}", "Скін за нікнеймом"),
+            (f"https://mc-heads.net/skin/{self.username}", "Скін за нікнеймом"),
+            ("https://minotar.net/skin/Steve", "Стандартний скін (Steve)"),
         ]
 
         for url, label in urls:
@@ -274,14 +271,15 @@ class SkinFetchWorker(QThread):
                 req = urllib.request.Request(url, headers={"User-Agent": "MinecraftLauncher/1.0"})
                 with urllib.request.urlopen(req, timeout=6) as resp:
                     data = resp.read()
-                pixmap = QPixmap()
-                if pixmap.loadFromData(data) and not pixmap.isNull():
-                    self.skin_loaded.emit(pixmap, label)
+                img = QImage()
+                if img.loadFromData(data) and not img.isNull():
+                    self._emit_from_image(img, label)
                     return
             except Exception:
                 continue
 
         self.skin_loaded.emit(QPixmap(), "Офлайн-режим (без мережі)")
+        self.skin_texture_loaded.emit(QImage(), "Офлайн-режим (без мережі)")
 
 
 class VersionFetchWorker(QThread):
@@ -564,7 +562,6 @@ class GameLaunchWorker(QThread):
             jvm_args = [f"-Xmx{self.ram_gb}G", f"-Xms1G"]
 
             if self.account_type == "microsoft" and self.account_uuid:
-                # Ліцензійний вхід через Microsoft: оновлюємо токен без authlib-injector
                 self.status_changed.emit("Перевірка та оновлення сесії Microsoft...")
                 ms_data = refresh_ms_session(self.account_uuid)
                 options = {
@@ -575,7 +572,6 @@ class GameLaunchWorker(QThread):
                     "jvmArguments": jvm_args,
                 }
             else:
-                # Офлайн-профіль: підключаємо локальний Yggdrasil-сервер для скіна
                 self.status_changed.emit("Налаштування профілю та скіна гравця...")
                 skin_server = LocalSkinServer.get_instance()
                 skin_server.configure(self.username, self.custom_skin_path)
@@ -701,7 +697,6 @@ def _recv_exact(sock: socket.socket, length: int) -> bytes:
 
 
 def _resolve_minecraft_srv(host: str, port: int) -> tuple[str, int]:
-    """Якщо порт не вказано явно (25565), перевіряє SRV-запис _minecraft._tcp.<host>."""
     if port != 25565:
         return host, port
     try:
@@ -724,7 +719,6 @@ def _resolve_minecraft_srv(host: str, port: int) -> tuple[str, int]:
 
 
 def ping_minecraft_server(address: str, timeout: float = 3.0) -> dict:
-    """Опитує сервер Minecraft за протоколом SLP та повертає онлайн, пінг і фавікон."""
     clean = address.strip()
     if ":" in clean:
         host_part, port_str = clean.rsplit(":", 1)
@@ -762,7 +756,6 @@ def ping_minecraft_server(address: str, timeout: float = 3.0) -> dict:
             json_raw = _recv_exact(sock, json_len).decode("utf-8", errors="replace")
             status_obj = json.loads(json_raw)
 
-            # Вимірюємо реальний Ping / Pong
             t0 = time.monotonic()
             ping_payload = struct.pack(">q", int(time.time() * 1000))
             sock.sendall(b"\x09\x01" + ping_payload)

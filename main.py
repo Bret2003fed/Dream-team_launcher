@@ -7,6 +7,7 @@ import ssl
 import sys
 import uuid
 from pathlib import Path
+from ui.skin_3d_viewer import Skin3DViewer
 
 try:
     import certifi
@@ -17,7 +18,7 @@ except Exception:
     ssl._create_default_https_context = ssl._create_unverified_context
 
 from PyQt5.QtCore import QPoint, QPointF, Qt, QTimer, QUrl
-from PyQt5.QtGui import QColor, QDesktopServices, QLinearGradient, QPainter, QPen, QPixmap, QPolygonF
+from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -67,6 +68,7 @@ from core.servers_reader import (
     get_servers_for_version,
     remove_server_from_version,
 )
+from core.updater import APP_VERSION, UpdateCheckWorker, UpdateDownloadWorker, run_installer_and_exit
 from core.worker import (
     GameLaunchWorker,
     LoaderVersionsFetchWorker,
@@ -462,6 +464,15 @@ QSlider::handle:horizontal {
     border-radius: 9px;
 }
 """
+
+
+def get_app_icon() -> QIcon:
+    """Повертає QIcon з launcher.ico (працює і в звичайному Python, і в PyInstaller)."""
+    base_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    icon_file = base_path / "launcher.ico"
+    if icon_file.exists():
+        return QIcon(str(icon_file))
+    return QIcon()
 
 
 def import_skin_to_storage(source_path: str) -> str:
@@ -1195,6 +1206,10 @@ class LauncherWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Minecraft Launcher")
+        app_icon = get_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+
         self.resize(1120, 680)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -1214,6 +1229,10 @@ class LauncherWindow(QMainWindow):
         self.modrinth_install_worker = None
         self.modrinth_icon_worker = None
         self.ms_login_worker = None
+        self.update_check_worker = None
+        self.update_download_worker = None
+        self._available_update_info = None
+        self._manual_update_check = False
         self._catalog_icon_labels = {}
         self._icon_bytes_cache = {}
         self._server_row_widgets = {}
@@ -1229,6 +1248,7 @@ class LauncherWindow(QMainWindow):
         self._refresh_servers_list()
         self._fetch_loader_builds_for_mc(self.loader_mc_version_combo.currentText())
         self._search_modrinth_catalog()
+        self._check_for_launcher_updates()
 
     @staticmethod
     def _get_initial(name: str) -> str:
@@ -1556,27 +1576,27 @@ class LauncherWindow(QMainWindow):
 
         outer_layout.addLayout(left_col, stretch=3)
 
+        # === ПРАВА ПАНЕЛЬ З ІНТЕРАКТИВНОЮ 3D-МОДЕЛЛЮ ===
         skin_panel = QFrame()
         skin_panel.setObjectName("SkinStage")
         skin_panel.setFixedWidth(265)
         skin_layout = QVBoxLayout(skin_panel)
-        skin_layout.setContentsMargins(18, 18, 18, 18)
-        skin_layout.setSpacing(8)
+        skin_layout.setContentsMargins(18, 16, 18, 16)
+        skin_layout.setSpacing(6)
 
         skin_tag = QLabel("3D ПЕРСОНАЖ")
         skin_tag.setAlignment(Qt.AlignCenter)
         skin_tag.setStyleSheet("font-size: 11px; font-weight: 800; color: #38bdf8; letter-spacing: 1.5px;")
         skin_layout.addWidget(skin_tag)
 
-        skin_layout.addStretch()
+        self.skin_viewer = Skin3DViewer(skin_panel)
+        self.skin_viewer.setMinimumHeight(245)
+        skin_layout.addWidget(self.skin_viewer, stretch=1)
 
-        self.skin_image_label = QLabel("Завантаження...")
-        self.skin_image_label.setAlignment(Qt.AlignCenter)
-        self.skin_image_label.setMinimumHeight(255)
-        self.skin_image_label.setStyleSheet("color: #64748b; font-size: 13px;")
-        skin_layout.addWidget(self.skin_image_label)
-
-        skin_layout.addStretch()
+        rotate_hint = QLabel("↻ Потягніть мишкою • 2× клік — скинути")
+        rotate_hint.setAlignment(Qt.AlignCenter)
+        rotate_hint.setStyleSheet("font-size: 10px; color: #64748b;")
+        skin_layout.addWidget(rotate_hint)
 
         acc_box = QFrame()
         acc_box.setStyleSheet(
@@ -2860,6 +2880,43 @@ class LauncherWindow(QMainWindow):
         game_layout.addWidget(self.ram_slider)
 
         layout.addWidget(game_card)
+
+        upd_card = QFrame()
+        upd_card.setObjectName("GlassCard")
+        upd_layout = QHBoxLayout(upd_card)
+        upd_layout.setContentsMargins(22, 18, 22, 18)
+        upd_layout.setSpacing(14)
+
+        upd_info_col = QVBoxLayout()
+        upd_info_col.setSpacing(4)
+
+        upd_title = QLabel(f"ОНОВЛЕННЯ ЛАУНЧЕРА  ·  ПОТОЧНА ВЕРСІЯ v{APP_VERSION}")
+        upd_title.setStyleSheet("font-size: 12px; font-weight: 800; color: #38bdf8; letter-spacing: 1px;")
+        upd_info_col.addWidget(upd_title)
+
+        self.settings_update_status_lbl = QLabel("Перевірка наявності нової версії на GitHub...")
+        self.settings_update_status_lbl.setObjectName("Hint")
+        self.settings_update_status_lbl.setWordWrap(True)
+        upd_info_col.addWidget(self.settings_update_status_lbl)
+
+        upd_layout.addLayout(upd_info_col, stretch=1)
+
+        self.check_update_btn = QPushButton("↻ Перевірити")
+        self.check_update_btn.setObjectName("SecondaryBtn")
+        self.check_update_btn.setCursor(Qt.PointingHandCursor)
+        self.check_update_btn.clicked.connect(
+            lambda: self._check_for_launcher_updates(manual=True)
+        )
+        upd_layout.addWidget(self.check_update_btn)
+
+        self.install_update_btn = QPushButton("⬆ Оновити")
+        self.install_update_btn.setObjectName("MsLoginBtn")
+        self.install_update_btn.setCursor(Qt.PointingHandCursor)
+        self.install_update_btn.setVisible(False)
+        self.install_update_btn.clicked.connect(self._start_launcher_update_install)
+        upd_layout.addWidget(self.install_update_btn)
+
+        layout.addWidget(upd_card)
         layout.addStretch()
 
         scroll.setWidget(scroll_content)
@@ -3089,15 +3146,12 @@ class LauncherWindow(QMainWindow):
 
         self.skin_status_label.setText("Оновлення...")
         self.skin_worker = SkinFetchWorker(username=username, custom_skin_path=custom_path)
-        self.skin_worker.skin_loaded.connect(self._on_skin_loaded)
+        self.skin_worker.skin_texture_loaded.connect(self._on_skin_texture_loaded)
         self.skin_worker.start()
 
-    def _on_skin_loaded(self, pixmap: QPixmap, status_text: str):
+    def _on_skin_texture_loaded(self, skin_img: QImage, status_text: str):
         self.skin_status_label.setText(status_text)
-        if not pixmap.isNull():
-            self.skin_image_label.setPixmap(pixmap)
-        else:
-            self.skin_image_label.setText("Скін недоступний")
+        self.skin_viewer.set_skin_image(skin_img)
 
     def _choose_custom_skin(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Оберіть скін", "", "Зображення PNG (*.png)")
@@ -3319,6 +3373,105 @@ class LauncherWindow(QMainWindow):
             if "Помилка запуску" in message:
                 StyledDialog.show_message(self, "Помилка запуску", message, "error")
 
+    # === АВТООНОВЛЕННЯ ЧЕРЕЗ GITHUB RELEASES ===
+
+    def _check_for_launcher_updates(self, manual: bool = False):
+        if self.update_check_worker is not None and self.update_check_worker.isRunning():
+            return
+
+        self._manual_update_check = manual
+        if hasattr(self, "check_update_btn"):
+            self.check_update_btn.setEnabled(False)
+        if hasattr(self, "settings_update_status_lbl"):
+            self.settings_update_status_lbl.setText("Перевірка оновлень на GitHub...")
+
+        self.update_check_worker = UpdateCheckWorker()
+        self.update_check_worker.update_available.connect(self._on_launcher_update_available)
+        self.update_check_worker.no_update_available.connect(self._on_no_launcher_update)
+        self.update_check_worker.start()
+
+    def _on_no_launcher_update(self, msg: str):
+        if hasattr(self, "check_update_btn"):
+            self.check_update_btn.setEnabled(True)
+        if hasattr(self, "settings_update_status_lbl"):
+            self.settings_update_status_lbl.setText(msg)
+            self.settings_update_status_lbl.setStyleSheet("color: #7c8ba1; font-size: 12px;")
+        if self._manual_update_check:
+            StyledDialog.show_message(self, "Оновлення лаунчера", msg, "info")
+
+    def _on_launcher_update_available(self, new_ver: str, download_url: str, asset_name: str, notes: str):
+        self._available_update_info = (new_ver, download_url, asset_name, notes)
+
+        if hasattr(self, "check_update_btn"):
+            self.check_update_btn.setEnabled(True)
+        if hasattr(self, "settings_update_status_lbl"):
+            self.settings_update_status_lbl.setText(
+                f"Доступна нова версія v{new_ver}! Натисни «Оновити» праворуч."
+            )
+            self.settings_update_status_lbl.setStyleSheet(
+                "color: #10b981; font-size: 12px; font-weight: 700;"
+            )
+        if hasattr(self, "install_update_btn"):
+            self.install_update_btn.setText(f"⬆ Оновити до v{new_ver}")
+            self.install_update_btn.setVisible(True)
+
+        notes_block = f"\n\nЩо нового:\n{notes[:300]}" if notes else ""
+        dlg = VersionInputDialog(
+            self,
+            title=f"Доступне оновлення лаунчера v{new_ver}!",
+            subtitle=(
+                f"Поточна версія: v{APP_VERSION}\n"
+                f"Нова версія на GitHub: v{new_ver}{notes_block}\n\n"
+                "Завантажити та встановити оновлення зараз?"
+            ),
+            confirm_only=True,
+        )
+        for btn in dlg.findChildren(QPushButton):
+            if btn.text() == "Видалити":
+                btn.setText("Оновити")
+                btn.setStyleSheet(
+                    "background-color: #10b981; color: #ffffff; border: none; "
+                    "border-radius: 9px; padding: 8px 20px; font-weight: 700;"
+                )
+
+        if dlg.exec_() == QDialog.Accepted:
+            self._start_launcher_update_install()
+
+    def _start_launcher_update_install(self):
+        if not self._available_update_info:
+            return
+
+        new_ver, download_url, asset_name, _ = self._available_update_info
+        if hasattr(self, "install_update_btn"):
+            self.install_update_btn.setEnabled(False)
+            self.install_update_btn.setText("⏳ Завантаження...")
+        if hasattr(self, "settings_update_status_lbl"):
+            self.settings_update_status_lbl.setText(f"Завантаження інсталятора v{new_ver}...")
+
+        self.status_label.setText(f"Завантаження оновлення лаунчера v{new_ver}...")
+        self.progress_bar.setValue(0)
+        self.percent_label.setText("0%")
+
+        self.update_download_worker = UpdateDownloadWorker(download_url, asset_name)
+        self.update_download_worker.progress_changed.connect(self._on_progress)
+        self.update_download_worker.download_finished.connect(self._on_update_downloaded)
+        self.update_download_worker.start()
+
+    def _on_update_downloaded(self, success: bool, result: str):
+        if not success:
+            if hasattr(self, "install_update_btn"):
+                self.install_update_btn.setEnabled(True)
+                self.install_update_btn.setText("⬆ Повторити оновлення")
+            self.status_label.setText("Помилка завантаження оновлення")
+            StyledDialog.show_message(self, "Помилка оновлення", result, "error")
+            return
+
+        if hasattr(self, "settings_update_status_lbl"):
+            self.settings_update_status_lbl.setText("Інсталятор завантажено. Запуск оновлення...")
+        self.status_label.setText("Запуск інсталятора оновлення...")
+        run_installer_and_exit(result)
+        QApplication.quit()
+
     def closeEvent(self, event):
         if self.server_ping_worker is not None:
             self.server_ping_worker.cancel()
@@ -3332,6 +3485,9 @@ class LauncherWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    icon = get_app_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     app.setStyleSheet(STYLESHEET)
     window = LauncherWindow()
     window.show()
