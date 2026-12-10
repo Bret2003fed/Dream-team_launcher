@@ -17,7 +17,7 @@ try:
 except Exception:
     ssl._create_default_https_context = ssl._create_unverified_context
 
-from PyQt5.QtCore import QPoint, QPointF, Qt, QTimer, QUrl
+from PyQt5.QtCore import QPoint, QPointF, QSize, Qt, QTimer, QUrl
 from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
     QApplication,
@@ -31,12 +31,14 @@ from PyQt5.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
     QSpinBox,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -475,6 +477,11 @@ def get_app_icon() -> QIcon:
     return QIcon()
 
 
+def resource_path(relative_path: str) -> str:
+    base_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return str(base_path / relative_path)
+
+
 def import_skin_to_storage(source_path: str) -> str:
     src = Path(source_path)
     if not src.exists():
@@ -483,6 +490,36 @@ def import_skin_to_storage(source_path: str) -> str:
     dest = SKINS_DIR / f"skin_{uuid.uuid4().hex[:10]}.png"
     shutil.copy2(src, dest)
     return str(dest)
+
+
+def import_avatar_to_storage(source_path: str) -> str:
+    src = Path(source_path)
+    if not src.exists():
+        return ""
+    SKINS_DIR.mkdir(parents=True, exist_ok=True)
+    ext = src.suffix.lower() if src.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") else ".png"
+    dest = SKINS_DIR / f"avatar_{uuid.uuid4().hex[:10]}{ext}"
+    shutil.copy2(src, dest)
+    return str(dest)
+
+
+def render_skin_head_pixmap(skin_img: QImage, size: int = 38) -> QPixmap:
+    """Вирізає голову скіна (8x8 + верхній шар 40,8) та масштабує без розмиття."""
+    if skin_img is None or skin_img.isNull() or skin_img.width() < 64:
+        return QPixmap()
+
+    s = max(1, skin_img.width() // 64)
+    head_canvas = QImage(8 * s, 8 * s, QImage.Format_ARGB32)
+    head_canvas.fill(Qt.transparent)
+
+    p = QPainter(head_canvas)
+    p.drawImage(0, 0, skin_img.copy(8 * s, 8 * s, 8 * s, 8 * s))
+    if skin_img.height() >= 64 * s:
+        p.drawImage(0, 0, skin_img.copy(40 * s, 8 * s, 8 * s, 8 * s))
+    p.end()
+
+    scaled = head_canvas.scaled(size, size, Qt.KeepAspectRatio, Qt.FastTransformation)
+    return QPixmap.fromImage(scaled)
 
 
 def detect_profile_mc_and_loader(ver_id: str, alias: str = "") -> tuple[str, str]:
@@ -1233,6 +1270,7 @@ class LauncherWindow(QMainWindow):
         self.update_download_worker = None
         self._available_update_info = None
         self._manual_update_check = False
+        self._current_skin_image = QImage()
         self._catalog_icon_labels = {}
         self._icon_bytes_cache = {}
         self._server_row_widgets = {}
@@ -1242,6 +1280,7 @@ class LauncherWindow(QMainWindow):
         self._catalog_mode = "modpack"
 
         self._init_ui()
+        self._setup_tray_icon()
         self._sync_accounts_ui()
         self._load_versions()
         self._refresh_skin_preview()
@@ -1334,13 +1373,16 @@ class LauncherWindow(QMainWindow):
         p_layout.setContentsMargins(10, 10, 10, 10)
         p_layout.setSpacing(10)
 
-        self.avatar_badge = QLabel(self._get_initial(self.config.get("username", "P")))
-        self.avatar_badge.setFixedSize(36, 36)
-        self.avatar_badge.setAlignment(Qt.AlignCenter)
+        self.avatar_badge = QPushButton(self._get_initial(self.config.get("username", "P")))
+        self.avatar_badge.setFixedSize(40, 40)
+        self.avatar_badge.setCursor(Qt.PointingHandCursor)
+        self.avatar_badge.setToolTip("Натисніть, щоб змінити аватар або обрати голову скіна")
         self.avatar_badge.setStyleSheet(
             "background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0ea5e9, stop:1 #10b981);"
-            "color: #ffffff; font-size: 16px; font-weight: 800; border-radius: 10px; border: none;"
+            "color: #ffffff; font-size: 16px; font-weight: 800; border-radius: 10px; "
+            "border: 1px solid rgba(56, 189, 248, 0.45); padding: 0px;"
         )
+        self.avatar_badge.clicked.connect(self._on_avatar_clicked)
         p_layout.addWidget(self.avatar_badge)
 
         p_text = QVBoxLayout()
@@ -1444,23 +1486,6 @@ class LauncherWindow(QMainWindow):
         left_col = QVBoxLayout()
         left_col.setSpacing(14)
 
-        hero = QFrame()
-        hero.setObjectName("HeroBanner")
-        hero_layout = QVBoxLayout(hero)
-        hero_layout.setContentsMargins(22, 16, 22, 16)
-        hero_layout.setSpacing(4)
-
-        self.welcome_label = QLabel(f"З поверненням, {self.config.get('username', 'Player')}!")
-        self.welcome_label.setObjectName("SectionTitle")
-        hero_layout.addWidget(self.welcome_label)
-
-        subtitle = QLabel("Обери версію чи встановлену збірку знизу та натисни «Грати» праворуч.")
-        subtitle.setStyleSheet("color: #cbd5e1; font-size: 13px;")
-        subtitle.setWordWrap(True)
-        hero_layout.addWidget(subtitle)
-
-        left_col.addWidget(hero)
-
         servers_card = QFrame()
         servers_card.setObjectName("GlassCard")
         srv_card_layout = QVBoxLayout(servers_card)
@@ -1526,47 +1551,89 @@ class LauncherWindow(QMainWindow):
 
         ver_card = QFrame()
         ver_card.setObjectName("GlassCard")
-        ver_card_layout = QVBoxLayout(ver_card)
-        ver_card_layout.setContentsMargins(18, 14, 18, 14)
-        ver_card_layout.setSpacing(10)
+        ver_card.setMinimumHeight(106)
+        ver_card_layout = QHBoxLayout(ver_card)
+        ver_card_layout.setContentsMargins(16, 14, 18, 14)
+        ver_card_layout.setSpacing(14)
+
+        self.active_ver_icon_btn = QPushButton("🟩")
+        self.active_ver_icon_btn.setFixedSize(56, 56)
+        self.active_ver_icon_btn.setCursor(Qt.PointingHandCursor)
+        self.active_ver_icon_btn.setToolTip("Натисніть, щоб змінити іконку для цієї версії або збірки")
+        self.active_ver_icon_btn.setStyleSheet(
+            "background-color: rgba(9, 13, 22, 0.9); color: #10b981; "
+            "border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 13px; "
+            "font-size: 24px; padding: 0px;"
+        )
+        self.active_ver_icon_btn.clicked.connect(self._on_active_version_icon_clicked)
+        ver_card_layout.addWidget(self.active_ver_icon_btn)
+
+        ver_right_col = QVBoxLayout()
+        ver_right_col.setSpacing(10)
 
         ver_top = QHBoxLayout()
         ver_tag = QLabel("ВЕРСІЯ / ЗБІРКА MINECRAFT")
-        ver_tag.setStyleSheet("font-size: 10px; font-weight: 800; color: #38bdf8; letter-spacing: 1px;")
+        ver_tag.setStyleSheet("font-size: 11px; font-weight: 800; color: #38bdf8; letter-spacing: 1px;")
         ver_top.addWidget(ver_tag)
         ver_top.addStretch()
 
         self.snapshots_cb = QCheckBox("Snapshots")
-        self.snapshots_cb.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.snapshots_cb.setStyleSheet("color: #94a3b8; font-size: 12px;")
         self.snapshots_cb.stateChanged.connect(self._load_versions)
         ver_top.addWidget(self.snapshots_cb)
 
         open_ver_mods_btn = QPushButton("🧩 Моди та збірки")
         open_ver_mods_btn.setObjectName("SecondaryBtn")
         open_ver_mods_btn.setCursor(Qt.PointingHandCursor)
-        open_ver_mods_btn.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        open_ver_mods_btn.setStyleSheet("padding: 5px 11px; font-size: 12px;")
         open_ver_mods_btn.clicked.connect(lambda: self._switch_page(2))
         ver_top.addWidget(open_ver_mods_btn)
 
         manage_ver_btn = QPushButton("📦 Керувати")
         manage_ver_btn.setObjectName("SecondaryBtn")
         manage_ver_btn.setCursor(Qt.PointingHandCursor)
-        manage_ver_btn.setStyleSheet("padding: 4px 10px; font-size: 11px;")
+        manage_ver_btn.setStyleSheet("padding: 5px 11px; font-size: 12px;")
         manage_ver_btn.clicked.connect(lambda: self._switch_page(1))
         ver_top.addWidget(manage_ver_btn)
-        ver_card_layout.addLayout(ver_top)
+        ver_right_col.addLayout(ver_top)
 
         self.version_combo = QComboBox()
+        self.version_combo.setMinimumHeight(46)
+        self.version_combo.setStyleSheet(
+            """
+            QComboBox {
+                background-color: rgba(9, 13, 22, 0.92);
+                border: 1px solid rgba(56, 189, 248, 0.35);
+                border-radius: 11px;
+                padding: 9px 14px;
+                color: #ffffff;
+                font-size: 15px;
+                font-weight: 700;
+            }
+            QComboBox:hover {
+                border: 1px solid #38bdf8;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #0f1624;
+                border: 1px solid #38bdf8;
+                selection-background-color: #0284c7;
+                color: #f8fafc;
+                font-size: 14px;
+                padding: 6px;
+            }
+            """
+        )
         self.version_combo.addItem(self.config.get("version", "1.20.4"), userData=self.config.get("version", "1.20.4"))
         self.version_combo.currentIndexChanged.connect(self._on_version_combo_changed)
-        ver_card_layout.addWidget(self.version_combo)
+        ver_right_col.addWidget(self.version_combo)
+        ver_card_layout.addLayout(ver_right_col, stretch=1)
 
         bottom_launch_row.addWidget(ver_card, stretch=3)
 
         self.play_btn = QPushButton("▶  ГРАТИ")
         self.play_btn.setObjectName("PlayBtn")
-        self.play_btn.setMinimumWidth(195)
-        self.play_btn.setMinimumHeight(86)
+        self.play_btn.setMinimumWidth(205)
+        self.play_btn.setMinimumHeight(106)
         self.play_btn.setCursor(Qt.PointingHandCursor)
         self.play_btn.clicked.connect(self._on_play_or_stop_clicked)
         self._add_glow(self.play_btn, "#10b981", blur=30)
@@ -2879,6 +2946,20 @@ class LauncherWindow(QMainWindow):
         self.ram_slider.valueChanged.connect(self._on_ram_slider_changed)
         game_layout.addWidget(self.ram_slider)
 
+        self.hide_on_launch_cb = QCheckBox(
+            "Згортати лаунчер у системний трей після запуску Minecraft"
+        )
+        self.hide_on_launch_cb.setChecked(
+            self.config.get("hide_to_tray_on_launch", True)
+        )
+        self.hide_on_launch_cb.setStyleSheet(
+            "color: #cbd5e1; font-size: 13px; margin-top: 6px;"
+        )
+        self.hide_on_launch_cb.stateChanged.connect(
+            self._on_hide_on_launch_changed
+        )
+        game_layout.addWidget(self.hide_on_launch_cb)
+
         layout.addWidget(game_card)
 
         upd_card = QFrame()
@@ -2937,6 +3018,10 @@ class LauncherWindow(QMainWindow):
         self.ram_slider.setValue(value)
         self.ram_slider.blockSignals(False)
         self.config["ram_gb"] = value
+        save_config(self.config)
+
+    def _on_hide_on_launch_changed(self, state: int):
+        self.config["hide_to_tray_on_launch"] = bool(state)
         save_config(self.config)
 
     def _start_microsoft_login(self):
@@ -3051,10 +3136,9 @@ class LauncherWindow(QMainWindow):
         active_uuid = self.config.get("account_uuid", "")
         active_type = self.config.get("account_type", "offline")
 
-        self.welcome_label.setText(f"З поверненням, {active_name}!")
         self.skin_nick_label.setText(active_name)
         self.side_nick_label.setText(active_name)
-        self.avatar_badge.setText(self._get_initial(active_name))
+        self._update_profile_avatar()
         self.reset_skin_btn.setVisible(bool(self.config.get("custom_skin_path")))
 
         if active_type == "microsoft":
@@ -3150,8 +3234,113 @@ class LauncherWindow(QMainWindow):
         self.skin_worker.start()
 
     def _on_skin_texture_loaded(self, skin_img: QImage, status_text: str):
+        self._current_skin_image = skin_img
         self.skin_status_label.setText(status_text)
         self.skin_viewer.set_skin_image(skin_img)
+        self._update_profile_avatar()
+
+    def _on_avatar_clicked(self):
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #0f1624;
+                border: 1px solid #38bdf8;
+                border-radius: 10px;
+                padding: 6px;
+                color: #f8fafc;
+            }
+            QMenu::item {
+                padding: 8px 14px;
+                border-radius: 6px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QMenu::item:selected {
+                background-color: #0284c7;
+                color: #ffffff;
+            }
+            """
+        )
+        pick_img_action = menu.addAction("🖼  Обрати зображення аватара...")
+        use_head_action = menu.addAction("🧑  Використовувати голову скіна")
+
+        action = menu.exec_(self.avatar_badge.mapToGlobal(QPoint(0, self.avatar_badge.height() + 4)))
+        if action == pick_img_action:
+            self._choose_custom_avatar()
+        elif action == use_head_action:
+            self._use_skin_head_as_avatar()
+
+    def _choose_custom_avatar(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Оберіть зображення для аватара", "", "Зображення (*.png *.jpg *.jpeg *.webp)"
+        )
+        if not file_path:
+            return
+
+        stored_path = import_avatar_to_storage(file_path) or file_path
+        active_uuid = self.config.get("account_uuid")
+        for acc in self.config.get("accounts", []):
+            if acc.get("uuid") == active_uuid:
+                acc["avatar_path"] = stored_path
+        self.config["custom_avatar_path"] = stored_path
+        save_config(self.config)
+        self._update_profile_avatar()
+
+    def _use_skin_head_as_avatar(self):
+        active_uuid = self.config.get("account_uuid")
+        for acc in self.config.get("accounts", []):
+            if acc.get("uuid") == active_uuid:
+                acc["avatar_path"] = ""
+        self.config["custom_avatar_path"] = ""
+        save_config(self.config)
+        self._update_profile_avatar()
+
+    def _update_profile_avatar(self):
+        active_name = self.config.get("username", "Player")
+        active_uuid = self.config.get("account_uuid", "")
+        avatar_path = self.config.get("custom_avatar_path", "")
+
+        for acc in self.config.get("accounts", []):
+            if acc.get("uuid") == active_uuid:
+                avatar_path = acc.get("avatar_path", "")
+                break
+
+        if avatar_path and Path(avatar_path).exists():
+            pix = QPixmap(avatar_path)
+            if not pix.isNull():
+                scaled = pix.scaled(
+                    40, 40,
+                    Qt.KeepAspectRatioByExpanding,
+                    Qt.SmoothTransformation,
+                )
+                self.avatar_badge.setText("")
+                self.avatar_badge.setIcon(QIcon(scaled))
+                self.avatar_badge.setIconSize(scaled.size())
+                self.avatar_badge.setStyleSheet(
+                    "background-color: #090d16; border-radius: 10px; "
+                    "border: 1px solid #38bdf8; padding: 0px;"
+                )
+                return
+
+        head_pix = render_skin_head_pixmap(self._current_skin_image, size=38)
+        if not head_pix.isNull():
+            self.avatar_badge.setText("")
+            self.avatar_badge.setIcon(QIcon(head_pix))
+            self.avatar_badge.setIconSize(head_pix.size())
+            self.avatar_badge.setStyleSheet(
+                "background-color: #090d16; border-radius: 10px; "
+                "border: 1px solid rgba(56, 189, 248, 0.55); padding: 0px;"
+            )
+            return
+
+        self.avatar_badge.setIcon(QIcon())
+        self.avatar_badge.setText(self._get_initial(active_name))
+        self.avatar_badge.setStyleSheet(
+            "background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0ea5e9, stop:1 #10b981);"
+            "color: #ffffff; font-size: 16px; font-weight: 800; border-radius: 10px; "
+            "border: 1px solid rgba(56, 189, 248, 0.45); padding: 0px;"
+        )
 
     def _choose_custom_skin(self):
         file_path, _ = QFileDialog.getOpenFileName(self, "Оберіть скін", "", "Зображення PNG (*.png)")
@@ -3207,6 +3396,127 @@ class LauncherWindow(QMainWindow):
         self.version_worker.versions_loaded.connect(self._on_versions_loaded)
         self.version_worker.start()
 
+    def _update_active_version_icon(self):
+        if not hasattr(self, "active_ver_icon_btn"):
+            return
+
+        ver_id = self.config.get("version", "")
+        if not ver_id:
+            return
+
+        icon_path = GAME_DIR / "versions" / ver_id / "icon.png"
+        if icon_path.exists():
+            pix = QPixmap(str(icon_path))
+            if not pix.isNull():
+                scaled = pix.scaled(
+                    52, 52,
+                    Qt.KeepAspectRatioByExpanding,
+                    Qt.SmoothTransformation,
+                )
+                self.active_ver_icon_btn.setText("")
+                self.active_ver_icon_btn.setIcon(QIcon(scaled))
+                self.active_ver_icon_btn.setIconSize(QSize(52, 52))
+                self.active_ver_icon_btn.setStyleSheet(
+                    "background-color: #090d16; border-radius: 13px; "
+                    "border: 1px solid #38bdf8; padding: 0px;"
+                )
+                return
+
+        alias = self.config.get("version_aliases", {}).get(ver_id, "")
+        _, prof_loader = detect_profile_mc_and_loader(ver_id, alias)
+        v_low = ver_id.lower()
+
+        if alias and ("(" in alias or "pack" in v_low):
+            emoji, border_col = "📦", "#a855f7"
+        elif prof_loader == "fabric":
+            emoji, border_col = "🧩", "#38bdf8"
+        elif prof_loader in ("forge", "neoforge"):
+            emoji, border_col = "⚒️", "#f59e0b"
+        else:
+            emoji, border_col = "🟩", "#10b981"
+
+        self.active_ver_icon_btn.setIcon(QIcon())
+        self.active_ver_icon_btn.setText(emoji)
+        self.active_ver_icon_btn.setStyleSheet(
+            f"background-color: rgba(9, 13, 22, 0.9); color: {border_col}; "
+            f"border: 1px solid {border_col}; border-radius: 13px; "
+            "font-size: 24px; padding: 0px;"
+        )
+
+    def _on_active_version_icon_clicked(self):
+        ver_id = self.config.get("version", "")
+        if not ver_id:
+            return
+
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #0f1624;
+                border: 1px solid #38bdf8;
+                border-radius: 10px;
+                padding: 6px;
+                color: #f8fafc;
+            }
+            QMenu::item {
+                padding: 8px 14px;
+                border-radius: 6px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QMenu::item:selected {
+                background-color: #0284c7;
+                color: #ffffff;
+            }
+            """
+        )
+        pick_action = menu.addAction("🖼  Обрати власну іконку для цієї версії...")
+        reset_action = menu.addAction("↺  Скинути іконку за замовчуванням")
+
+        action = menu.exec_(self.active_ver_icon_btn.mapToGlobal(QPoint(0, -76)))
+        if action == pick_action:
+            self._choose_custom_version_icon(ver_id)
+        elif action == reset_action:
+            self._reset_custom_version_icon(ver_id)
+
+    def _choose_custom_version_icon(self, ver_id: str):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Оберіть іконку для {ver_id}",
+            "",
+            "Зображення (*.png *.jpg *.jpeg *.webp)",
+        )
+        if not file_path:
+            return
+
+        ver_dir = GAME_DIR / "versions" / ver_id
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        dest_icon = ver_dir / "icon.png"
+
+        img = QImage(file_path)
+        if not img.isNull():
+            scaled = img.scaled(
+                128, 128,
+                Qt.KeepAspectRatioByExpanding,
+                Qt.SmoothTransformation,
+            )
+            scaled.save(str(dest_icon), "PNG")
+        else:
+            shutil.copy2(file_path, dest_icon)
+
+        self._update_active_version_icon()
+        self._refresh_installed_versions_manager()
+
+    def _reset_custom_version_icon(self, ver_id: str):
+        dest_icon = GAME_DIR / "versions" / ver_id / "icon.png"
+        if dest_icon.exists():
+            try:
+                dest_icon.unlink()
+            except Exception:
+                pass
+        self._update_active_version_icon()
+        self._refresh_installed_versions_manager()
+
     def _rebuild_version_combo(self):
         saved = self.config.get("version", "1.20.4")
         self.version_combo.blockSignals(True)
@@ -3222,12 +3532,14 @@ class LauncherWindow(QMainWindow):
 
         self.version_combo.setCurrentIndex(target_index)
         self.version_combo.blockSignals(False)
+        self._update_active_version_icon()
 
     def _on_version_combo_changed(self, index: int):
         ver = self.version_combo.itemData(index)
         if ver:
             self.config["version"] = ver
             save_config(self.config)
+            self._update_active_version_icon()
             self._refresh_installed_versions_manager()
             self._refresh_servers_list()
             self._sync_installed_mods_ver_combo(preferred_ver=ver)
@@ -3356,12 +3668,14 @@ class LauncherWindow(QMainWindow):
         self.percent_label.setText("100%")
         self.progress_bar.setValue(self.progress_bar.maximum())
         self._close_engine_splash()
+        self._hide_to_tray_on_launch()
 
     def _on_game_exited(self, clean_exit: bool, message: str):
         self._close_engine_splash()
         self._set_game_running_state(False)
         self.status_label.setText(message)
         self.launch_worker = None
+        self._restore_from_tray()
 
         if clean_exit:
             self.percent_label.setText("")
@@ -3472,6 +3786,75 @@ class LauncherWindow(QMainWindow):
         run_installer_and_exit(result)
         QApplication.quit()
 
+    def _setup_tray_icon(self):
+        self.tray_icon = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+
+        icon_path = resource_path("launcher.ico")
+        tray_qicon = QIcon(icon_path) if os.path.exists(icon_path) else self.windowIcon()
+
+        self.tray_icon = QSystemTrayIcon(tray_qicon, self)
+        self.tray_icon.setToolTip("Minecraft Launcher")
+
+        tray_menu = QMenu(self)
+        tray_menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #0f1624;
+                border: 1px solid #38bdf8;
+                border-radius: 8px;
+                padding: 4px;
+                color: #f8fafc;
+            }
+            QMenu::item {
+                padding: 6px 14px;
+                border-radius: 5px;
+                font-size: 12px;
+            }
+            QMenu::item:selected {
+                background-color: #0284c7;
+            }
+            """
+        )
+        show_action = tray_menu.addAction("Відкрити лаунчер")
+        quit_action = tray_menu.addAction("Вийти")
+
+        show_action.triggered.connect(self._restore_from_tray)
+        quit_action.triggered.connect(self._quit_from_tray)
+
+        self.tray_icon.setContextMenu(tray_menu)
+        self.tray_icon.activated.connect(self._on_tray_activated)
+        self.tray_icon.show()
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._restore_from_tray()
+
+    def _hide_to_tray_on_launch(self):
+        if not self.config.get("hide_to_tray_on_launch", True):
+            return
+        if self.tray_icon is not None and self.tray_icon.isVisible():
+            self.hide()
+            self.tray_icon.showMessage(
+                "Minecraft запущено",
+                "Лаунчер згорнуто у фоновий режим (біля годинника).",
+                QSystemTrayIcon.Information,
+                2500,
+            )
+        else:
+            self.showMinimized()
+
+    def _restore_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_from_tray(self):
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
+        QApplication.quit()
+
     def closeEvent(self, event):
         if self.server_ping_worker is not None:
             self.server_ping_worker.cancel()
@@ -3479,6 +3862,8 @@ class LauncherWindow(QMainWindow):
             self.modrinth_icon_worker.cancel()
         if self.ms_login_worker is not None:
             self.ms_login_worker.cancel()
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
         self._close_engine_splash()
         super().closeEvent(event)
 
