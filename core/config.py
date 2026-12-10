@@ -89,7 +89,6 @@ def load_config() -> dict:
                 )
             ]
 
-        # Гарантуємо наявність поля type у всіх збережених акаунтах
         for acc in merged["accounts"]:
             acc.setdefault("type", "offline")
             acc.setdefault("skin_path", "")
