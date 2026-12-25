@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 GITHUB_REPO = "Bret2003fed/Dream-team_launcher"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -24,6 +24,21 @@ def _parse_version(ver_str: str) -> tuple[int, ...]:
 
 def is_newer_version(remote_tag: str, current_ver: str = APP_VERSION) -> bool:
     return _parse_version(remote_tag) > _parse_version(current_ver)
+
+
+def _find_setup_asset(assets: list[dict]) -> tuple[str, str] | None:
+    for asset in assets:
+        name = asset.get("name", "")
+        download_url = asset.get("browser_download_url", "")
+        if (
+            isinstance(name, str)
+            and name.lower().startswith("minecraftlauncher_setup")
+            and name.lower().endswith(".exe")
+            and isinstance(download_url, str)
+            and download_url
+        ):
+            return download_url, name
+    return None
 
 
 class UpdateCheckWorker(QThread):
@@ -50,16 +65,10 @@ class UpdateCheckWorker(QThread):
                 return
 
             assets = data.get("assets", [])
-            exe_url = ""
-            exe_name = ""
-            for asset in assets:
-                name = asset.get("name", "")
-                if name.lower().endswith(".exe"):
-                    exe_url = asset.get("browser_download_url", "")
-                    exe_name = name
-                    break
+            setup_asset = _find_setup_asset(assets)
 
-            if exe_url:
+            if setup_asset:
+                exe_url, exe_name = setup_asset
                 notes = (data.get("body") or "").strip()
                 self.update_available.emit(
                     tag_name.lstrip("vV"),
@@ -69,7 +78,7 @@ class UpdateCheckWorker(QThread):
                 )
             else:
                 self.no_update_available.emit(
-                    "Новий реліз знайдено, але .exe інсталятор ще не прикріплено."
+                    "Новий реліз знайдено, але інсталятор MinecraftLauncher_Setup_*.exe ще не прикріплено."
                 )
         except Exception:
             self.no_update_available.emit(
