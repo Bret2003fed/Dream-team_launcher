@@ -50,6 +50,7 @@ def make_offline_account(username: str, skin_path: str = "") -> dict:
         "uuid": offline_uuid,
         "type": "offline",
         "skin_path": skin_path,
+        "skin_model": "classic",
     }
 
 
@@ -92,6 +93,7 @@ def load_config() -> dict:
         for acc in merged["accounts"]:
             acc.setdefault("type", "offline")
             acc.setdefault("skin_path", "")
+            acc.setdefault("skin_model", "classic")
 
         active_name = merged.get("username", "")
         active_acc = next(

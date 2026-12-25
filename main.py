@@ -6,6 +6,7 @@ import shutil
 import ssl
 import sys
 import uuid
+import zipfile
 from pathlib import Path
 from ui.skin_3d_viewer import Skin3DViewer
 
@@ -17,10 +18,21 @@ try:
 except Exception:
     ssl._create_default_https_context = ssl._create_unverified_context
 
-from PyQt5.QtCore import QPoint, QPointF, QSize, Qt, QTimer, QUrl
+from PyQt5.QtCore import (
+    QEasingCurve,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+)
 from PyQt5.QtGui import QColor, QDesktopServices, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -30,6 +42,8 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMenu,
     QProgressBar,
@@ -37,8 +51,10 @@ from PyQt5.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -73,12 +89,64 @@ from core.servers_reader import (
 from core.updater import APP_VERSION, UpdateCheckWorker, UpdateDownloadWorker, run_installer_and_exit
 from core.worker import (
     GameLaunchWorker,
+    LoaderVersionOptionsWorker,
     LoaderVersionsFetchWorker,
     ModLoaderInstallWorker,
     ServerStatusPingWorker,
     SkinFetchWorker,
     VersionFetchWorker,
 )
+
+MAX_OFFLINE_ACCOUNTS = 2
+
+
+def extract_pack_icon(entry: Path, size: int = 64) -> QIcon:
+    """Load a pack icon from a folder or archive without extracting it."""
+    candidates = ("pack.png", "icon.png", "logo.png")
+    try:
+        if entry.is_dir():
+            icon_path = next(
+                (entry / name for name in candidates if (entry / name).is_file()),
+                None,
+            )
+            if icon_path is None:
+                return QIcon()
+            pixmap = QPixmap(str(icon_path))
+        elif entry.is_file() and entry.suffix.lower() == ".zip":
+            with zipfile.ZipFile(entry) as archive:
+                members = archive.infolist()
+                icon_member = next(
+                    (
+                        member
+                        for member in sorted(
+                            members,
+                            key=lambda item: (
+                                Path(item.filename).name.lower() not in candidates,
+                                item.filename.count("/"),
+                            ),
+                        )
+                        if not member.is_dir()
+                        and Path(member.filename).name.lower() in candidates
+                        and member.file_size <= 8 * 1024 * 1024
+                    ),
+                    None,
+                )
+                if icon_member is None:
+                    return QIcon()
+                pixmap = QPixmap()
+                if not pixmap.loadFromData(archive.read(icon_member)):
+                    return QIcon()
+        else:
+            return QIcon()
+
+        if pixmap.isNull():
+            return QIcon()
+        return QIcon(
+            pixmap.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        )
+    except (OSError, RuntimeError, zipfile.BadZipFile, KeyError):
+        return QIcon()
+
 
 STYLESHEET = """
 QMainWindow {
@@ -97,7 +165,7 @@ QWidget#RootFrame {
     font-family: "Segoe UI", "Inter", Arial, sans-serif;
     font-size: 14px;
 }
-QWidget#RootFrame[maximized="true"] {
+QWidget#RootFrame[windowMaximized="true"] {
     border-radius: 0px;
     border: none;
 }
@@ -127,7 +195,7 @@ QFrame#TitleBar {
     border-top-left-radius: 16px;
     border-top-right-radius: 16px;
 }
-QFrame#TitleBar[maximized="true"] {
+QFrame#TitleBar[windowMaximized="true"] {
     border-top-left-radius: 0px;
     border-top-right-radius: 0px;
 }
@@ -164,7 +232,7 @@ QFrame#Sidebar {
     border-right: 1px solid rgba(255, 255, 255, 0.06);
     border-bottom-left-radius: 16px;
 }
-QFrame#Sidebar[maximized="true"] {
+QFrame#Sidebar[windowMaximized="true"] {
     border-bottom-left-radius: 0px;
 }
 QPushButton#NavBtn {
@@ -189,6 +257,63 @@ QPushButton#NavBtn[active="true"] {
     );
     color: #38bdf8;
     border: 1px solid rgba(56, 189, 248, 0.35);
+}
+QPushButton#NavBtn[sidebarExpanded="false"] {
+    text-align: center;
+    padding: 8px 0px;
+}
+QPushButton#NavBtn[sidebarExpanded="true"] {
+    text-align: left;
+    padding: 13px 16px;
+}
+QPushButton#SecondaryBtn[sidebarExpanded="false"] {
+    padding: 8px 0px;
+}
+QPushButton#SecondaryBtn[sidebarExpanded="true"] {
+    padding: 8px 13px;
+}
+QPushButton#SidebarVersionBtn {
+    background-color: rgba(15, 22, 36, 0.7);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 9px;
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: center;
+    padding: 6px 0px;
+}
+QPushButton#SidebarVersionBtn[sidebarExpanded="true"] {
+    text-align: left;
+    padding-left: 10px;
+}
+QPushButton#SidebarVersionBtn:hover {
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    background-color: rgba(30, 41, 59, 0.9);
+}
+QPushButton#SidebarVersionBtn:checked {
+    border: 1px solid #38bdf8;
+    background-color: rgba(14, 165, 233, 0.22);
+    color: #ffffff;
+}
+QPushButton#SidebarAddVersionBtn {
+    background-color: rgba(14, 165, 233, 0.14);
+    border: 1px dashed rgba(56, 189, 248, 0.5);
+    border-radius: 10px;
+    color: #38bdf8;
+    font-size: 16px;
+    font-weight: 800;
+}
+QPushButton#SidebarAddVersionBtn:hover {
+    background-color: rgba(14, 165, 233, 0.26);
+    border: 1px solid #38bdf8;
+    color: #ffffff;
+}
+QPushButton#SidebarAddVersionBtn[sidebarExpanded="false"] {
+    padding: 6px 0px;
+}
+QPushButton#SidebarAddVersionBtn[sidebarExpanded="true"] {
+    text-align: left;
+    padding-left: 14px;
 }
 
 /* Вкладки всередині сторінки */
@@ -1239,6 +1364,555 @@ class VersionInputDialog(QDialog):
         layout.addLayout(btn_row)
 
 
+class ClickableFrame(QFrame):
+    clicked = pyqtSignal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class CollapsibleSidebar(QFrame):
+    def __init__(self, collapsed_width: int = 64, expanded_width: int = 210, parent=None):
+        super().__init__(parent)
+        self.collapsed_width = collapsed_width
+        self.expanded_width = expanded_width
+        self._items = []
+        self._version_items = []
+        self._expanded = False
+
+        self.setMinimumWidth(collapsed_width)
+        self.setMaximumWidth(collapsed_width)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+
+        self._min_width_animation = QPropertyAnimation(self, b"minimumWidth", self)
+        self._max_width_animation = QPropertyAnimation(self, b"maximumWidth", self)
+        for animation in (self._min_width_animation, self._max_width_animation):
+            animation.setDuration(180)
+            animation.setEasingCurve(QEasingCurve.OutCubic)
+        self._max_width_animation.finished.connect(self._finish_collapse)
+
+        self._collapse_timer = QTimer(self)
+        self._collapse_timer.setSingleShot(True)
+        self._collapse_timer.timeout.connect(self._collapse)
+
+    def register_button(self, button: QPushButton, icon_text: str, full_text: str):
+        button.setProperty("sidebarExpanded", False)
+        button.setText(icon_text)
+        button.setToolTip(full_text)
+        self._items.append((button, icon_text, full_text))
+
+    def register_version_button(
+        self,
+        button: QPushButton,
+        icon_text: str,
+        full_text: str,
+        has_icon: bool,
+    ):
+        self._version_items.append((button, icon_text, full_text, has_icon))
+        self._set_version_button_expanded(button, icon_text, full_text, has_icon, self._expanded)
+
+    def clear_version_buttons(self):
+        self._version_items.clear()
+
+    def enterEvent(self, event):
+        self._collapse_timer.stop()
+        self._expand()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._collapse_timer.start(120)
+        super().leaveEvent(event)
+
+    def _set_buttons_expanded(self, expanded: bool):
+        for button, icon_text, full_text in self._items:
+            button.setText(f"{icon_text}   {full_text}" if expanded else icon_text)
+            button.setToolTip("" if expanded else full_text)
+            button.setProperty("sidebarExpanded", expanded)
+            button.style().unpolish(button)
+            button.style().polish(button)
+        for button, icon_text, full_text, has_icon in self._version_items:
+            self._set_version_button_expanded(button, icon_text, full_text, has_icon, expanded)
+
+    @staticmethod
+    def _set_version_button_expanded(
+        button: QPushButton,
+        icon_text: str,
+        full_text: str,
+        has_icon: bool,
+        expanded: bool,
+    ):
+        if expanded:
+            button.setText(f"{icon_text}  {full_text}" if icon_text else full_text)
+            button.setToolTip("")
+        else:
+            button.setText("" if has_icon else icon_text)
+            button.setToolTip(full_text)
+        button.setProperty("sidebarExpanded", expanded)
+        button.style().unpolish(button)
+        button.style().polish(button)
+
+    def _animate_width(self, target_width: int):
+        current_width = self.width()
+        for animation in (self._min_width_animation, self._max_width_animation):
+            animation.stop()
+            animation.setStartValue(current_width)
+            animation.setEndValue(target_width)
+            animation.start()
+
+    def _expand(self):
+        if self._expanded:
+            return
+        self._expanded = True
+        self._set_buttons_expanded(True)
+        self._animate_width(self.expanded_width)
+
+    def _collapse(self):
+        if self._expanded:
+            self._expanded = False
+            self._animate_width(self.collapsed_width)
+
+    def _finish_collapse(self):
+        if not self._expanded:
+            self._set_buttons_expanded(False)
+
+
+class AddProfileDialog(QDialog):
+    def __init__(self, parent=None, offline_limit_reached: bool = False):
+        super().__init__(parent)
+        self.setWindowTitle("Новий профіль")
+        self.setFixedSize(400, 365 if offline_limit_reached else 315)
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #0b1120;
+                color: #f8fafc;
+            }
+            QLabel { color: #cbd5e1; }
+            QLineEdit {
+                background-color: #090d16;
+                border: 1px solid rgba(56, 189, 248, 0.35);
+                border-radius: 10px;
+                padding: 10px 12px;
+                color: #ffffff;
+                font-size: 14px;
+            }
+            QLineEdit:focus { border: 1px solid #38bdf8; }
+            """
+        )
+        self.picked_skin_path = ""
+        self.result_mode = None
+        self.skin_model = "classic"
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("Додати акаунт")
+        title.setStyleSheet("font-size: 18px; font-weight: 800; color: #f8fafc;")
+        layout.addWidget(title)
+
+        ms_btn = QPushButton("Увійти через Microsoft")
+        ms_btn.setObjectName("MsLoginBtn")
+        ms_btn.setMinimumHeight(40)
+        ms_btn.setCursor(Qt.PointingHandCursor)
+        ms_btn.clicked.connect(self._choose_ms)
+        layout.addWidget(ms_btn)
+
+        sep = QLabel("— або створіть офлайн-профіль —")
+        sep.setAlignment(Qt.AlignCenter)
+        sep.setStyleSheet("color: #64748b; font-size: 11px;")
+        layout.addWidget(sep)
+
+        self.nick_input = QLineEdit()
+        self.nick_input.setPlaceholderText("Введіть нікнейм...")
+        self.nick_input.returnPressed.connect(self._choose_offline)
+        layout.addWidget(self.nick_input)
+
+        model_row = QHBoxLayout()
+        model_row.setSpacing(8)
+
+        model_lbl = QLabel("Модель рук:")
+        model_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        model_row.addWidget(model_lbl)
+
+        self.classic_btn = QPushButton("Classic (4px)")
+        self.slim_btn = QPushButton("Slim (3px)")
+        for button, mode in (
+            (self.classic_btn, "classic"),
+            (self.slim_btn, "slim"),
+        ):
+            button.setCheckable(True)
+            button.setMinimumHeight(32)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: #090d16;
+                    border: 1px solid rgba(148, 163, 184, 0.3);
+                    border-radius: 8px;
+                    color: #cbd5e1;
+                    font-size: 12px;
+                    font-weight: 600;
+                    padding: 0 10px;
+                }
+                QPushButton:checked {
+                    background-color: rgba(14, 165, 233, 0.22);
+                    border: 1px solid #38bdf8;
+                    color: #ffffff;
+                }
+                """
+            )
+            button.clicked.connect(
+                lambda checked, selected=mode: self._set_skin_model(selected)
+                if checked
+                else self._set_skin_model(self.skin_model)
+            )
+            model_row.addWidget(button, stretch=1)
+
+        self.classic_btn.setChecked(True)
+        layout.addLayout(model_row)
+
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(10)
+
+        self.skin_btn = QPushButton("🖼 Скін (.png)")
+        self.skin_btn.setObjectName("SecondaryBtn")
+        self.skin_btn.setMinimumHeight(38)
+        self.skin_btn.setCursor(Qt.PointingHandCursor)
+        self.skin_btn.clicked.connect(self._pick_skin)
+        bottom_row.addWidget(self.skin_btn, stretch=1)
+
+        create_btn = QPushButton("+ Створити")
+        create_btn.setMinimumHeight(38)
+        create_btn.setCursor(Qt.PointingHandCursor)
+        create_btn.setStyleSheet(
+            "background-color: #0ea5e9; color: #ffffff; font-weight: 700; "
+            "border-radius: 9px; border: none; padding: 0 18px;"
+        )
+        create_btn.clicked.connect(self._choose_offline)
+        bottom_row.addWidget(create_btn, stretch=1)
+        layout.addLayout(bottom_row)
+
+        if offline_limit_reached:
+            limit_lbl = QLabel(
+                f"Досягнуто ліміт: максимум {MAX_OFFLINE_ACCOUNTS} офлайн-акаунти.\n"
+                "Видаліть один із наявних, щоб створити новий."
+            )
+            limit_lbl.setAlignment(Qt.AlignCenter)
+            limit_lbl.setWordWrap(True)
+            limit_lbl.setStyleSheet(
+                "color: #fbbf24; background-color: rgba(251, 191, 36, 0.12); "
+                "border: 1px solid rgba(251, 191, 36, 0.35); border-radius: 8px; "
+                "padding: 8px; font-size: 11px; font-weight: 600;"
+            )
+            layout.addWidget(limit_lbl)
+
+            self.nick_input.setEnabled(False)
+            self.skin_btn.setEnabled(False)
+            self.classic_btn.setEnabled(False)
+            self.slim_btn.setEnabled(False)
+            create_btn.setEnabled(False)
+            create_btn.setStyleSheet(
+                "background-color: #1e293b; color: #64748b; font-weight: 700; "
+                "border-radius: 9px; border: none; padding: 0 18px;"
+            )
+
+    def _set_skin_model(self, mode: str):
+        self.skin_model = mode
+        self.classic_btn.setChecked(mode == "classic")
+        self.slim_btn.setChecked(mode == "slim")
+
+    def _pick_skin(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Оберіть скін", "", "PNG зображення (*.png)"
+        )
+        if path:
+            self.picked_skin_path = path
+            self.skin_btn.setText("✓ Скін обрано")
+
+    def _choose_ms(self):
+        self.result_mode = "microsoft"
+        self.accept()
+
+    def _choose_offline(self):
+        if not self.nick_input.text().strip():
+            self.nick_input.setFocus()
+            return
+        self.result_mode = "offline"
+        self.accept()
+
+
+class AddVersionDialog(QDialog):
+    def __init__(self, mc_versions: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Додати версію гри")
+        self.setFixedWidth(500)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        self.setStyleSheet(
+            """
+            QDialog { background-color: #0b1120; color: #f8fafc; }
+            QLabel { color: #cbd5e1; font-size: 12px; font-weight: 600; }
+            QComboBox, QLineEdit {
+                background-color: #090d16;
+                border: 1px solid rgba(56, 189, 248, 0.35);
+                border-radius: 10px;
+                padding: 9px 12px;
+                color: #ffffff;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            QComboBox:focus, QLineEdit:focus { border: 1px solid #38bdf8; }
+            QComboBox::drop-down { border: none; width: 26px; }
+            QComboBox QAbstractItemView {
+                background-color: #0f172a;
+                color: #f8fafc;
+                selection-background-color: #0ea5e9;
+                border: 1px solid rgba(56, 189, 248, 0.35);
+            }
+            """
+        )
+
+        self.selected_version = ""
+        self.selected_loader = "vanilla"
+        self.selected_loader_version = ""
+        self.custom_name = ""
+        self._loader_workers = []
+        self._loader_versions_request = 0
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("Встановити версію Minecraft")
+        title.setStyleSheet("font-size: 19px; font-weight: 800; color: #f8fafc;")
+        layout.addWidget(title)
+
+        layout.addWidget(QLabel("Версія гри:"))
+        self.version_combo = QComboBox()
+        self.version_combo.addItems(
+            mc_versions or ["1.21.4", "1.21.1", "1.20.4", "1.20.1", "1.19.2", "1.16.5"]
+        )
+        self.version_combo.currentIndexChanged.connect(self._on_mc_version_changed)
+        layout.addWidget(self.version_combo)
+
+        layout.addWidget(QLabel("Модлоадер:"))
+        loader_row = QHBoxLayout()
+        loader_row.setSpacing(6)
+        self.loader_buttons = {}
+        self.loader_button_group = QButtonGroup(self)
+        self.loader_button_group.setExclusive(True)
+        for loader_id, label in (
+            ("vanilla", "Vanilla"),
+            ("fabric", "Fabric"),
+            ("forge", "Forge"),
+            ("quilt", "Quilt"),
+        ):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setMinimumHeight(36)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: #090d16;
+                    border: 1px solid rgba(148, 163, 184, 0.25);
+                    border-radius: 8px;
+                    color: #94a3b8;
+                    font-size: 12px;
+                    font-weight: 700;
+                    padding: 0 8px;
+                }
+                QPushButton:hover {
+                    border: 1px solid rgba(56, 189, 248, 0.6);
+                    color: #f8fafc;
+                }
+                QPushButton:checked {
+                    background-color: rgba(14, 165, 233, 0.22);
+                    border: 1px solid #38bdf8;
+                    color: #ffffff;
+                }
+                """
+            )
+            button.clicked.connect(
+                lambda checked, key=loader_id:
+                self._set_loader(key) if checked else None
+            )
+            loader_row.addWidget(button, stretch=1)
+            self.loader_buttons[loader_id] = button
+            self.loader_button_group.addButton(button)
+        layout.addLayout(loader_row)
+
+        self.loader_version_box = QWidget()
+        loader_version_layout = QVBoxLayout(self.loader_version_box)
+        loader_version_layout.setContentsMargins(0, 0, 0, 0)
+        loader_version_layout.setSpacing(6)
+        self.loader_version_label = QLabel("Версія модлоадера:")
+        loader_version_layout.addWidget(self.loader_version_label)
+
+        self.loader_version_combo = QComboBox()
+        loader_version_layout.addWidget(self.loader_version_combo)
+        self.loader_version_status = QLabel("")
+        self.loader_version_status.setWordWrap(True)
+        self.loader_version_status.setStyleSheet("color: #fbbf24; font-size: 11px;")
+        loader_version_layout.addWidget(self.loader_version_status)
+        self.loader_version_box.setVisible(False)
+        layout.addWidget(self.loader_version_box)
+
+        layout.addWidget(QLabel("Назва профілю:"))
+        self.name_input = QLineEdit()
+        layout.addWidget(self.name_input)
+
+        button_row = QHBoxLayout()
+        button_row.setSpacing(10)
+
+        cancel_button = QPushButton("Скасувати")
+        cancel_button.setMinimumHeight(38)
+        cancel_button.setCursor(Qt.PointingHandCursor)
+        cancel_button.setStyleSheet(
+            "background-color: #1e293b; color: #e2e8f0; "
+            "border: 1px solid rgba(148, 163, 184, 0.25); "
+            "border-radius: 10px; font-weight: 700; font-size: 13px;"
+        )
+        cancel_button.clicked.connect(self.reject)
+        button_row.addWidget(cancel_button, stretch=1)
+
+        self.install_button = QPushButton("Встановити")
+        self.install_button.setMinimumHeight(40)
+        self.install_button.setCursor(Qt.PointingHandCursor)
+        self.install_button.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #0ea5e9;
+                color: #ffffff;
+                border-radius: 10px;
+                border: none;
+                font-weight: 800;
+                font-size: 13px;
+            }
+            QPushButton:hover { background-color: #38bdf8; }
+            QPushButton:disabled { background-color: #1e293b; color: #64748b; }
+            """
+        )
+        self.install_button.clicked.connect(self._confirm)
+        button_row.addWidget(self.install_button, stretch=1)
+        layout.addLayout(button_row)
+
+        self.loader_buttons["vanilla"].setChecked(True)
+        self._update_name_placeholder()
+
+    def _confirm(self):
+        self.selected_version = self.version_combo.currentText().strip()
+        self.selected_loader_version = ""
+        if self.selected_loader != "vanilla":
+            self.selected_loader_version = self.loader_version_combo.currentData() or ""
+        self.custom_name = self.name_input.text().strip()
+        self.accept()
+
+    def _set_loader(self, loader_key: str):
+        self.selected_loader = loader_key
+        self.loader_buttons[loader_key].setChecked(True)
+        self._update_name_placeholder()
+
+        is_vanilla = loader_key == "vanilla"
+        self.loader_version_box.setVisible(not is_vanilla)
+        self.install_button.setEnabled(True)
+        if not is_vanilla:
+            loader_name = self.loader_buttons[loader_key].text()
+            self.loader_version_label.setText(f"Версія {loader_name}:")
+            self._load_loader_versions()
+        self.adjustSize()
+
+    def _on_mc_version_changed(self, index: int):
+        if index < 0:
+            return
+        self._update_name_placeholder()
+        if self.selected_loader != "vanilla":
+            self._load_loader_versions()
+
+    def _update_name_placeholder(self):
+        mc_version = self.version_combo.currentText().strip()
+        loader_name = self.loader_buttons[self.selected_loader].text()
+        self.name_input.setPlaceholderText(
+            f"Напр.: {loader_name} {mc_version} (необов'язково)"
+        )
+
+    def _load_loader_versions(self):
+        mc_version = self.version_combo.currentText().strip()
+        if not mc_version:
+            return
+
+        self._loader_versions_request += 1
+        request_id = self._loader_versions_request
+        self.loader_version_combo.clear()
+        self.loader_version_combo.addItem("Завантаження...")
+        self.loader_version_combo.setEnabled(False)
+        self.loader_version_status.setText("")
+        self.install_button.setEnabled(False)
+
+        worker = LoaderVersionOptionsWorker(self.selected_loader, mc_version, self)
+        self._loader_workers.append(worker)
+        worker.versions_loaded.connect(
+            lambda loader, loaded_mc, versions, error:
+            self._on_loader_versions_loaded(
+                request_id, loader, loaded_mc, versions, error
+            )
+        )
+        worker.finished.connect(lambda current_worker=worker: self._forget_loader_worker(current_worker))
+        worker.start()
+
+    def _on_loader_versions_loaded(
+        self,
+        request_id: int,
+        loader: str,
+        mc_version: str,
+        versions: list,
+        error: str,
+    ):
+        if (
+            request_id != self._loader_versions_request
+            or loader != self.selected_loader
+            or mc_version != self.version_combo.currentText().strip()
+        ):
+            return
+
+        self.loader_version_combo.clear()
+        if versions:
+            for version in versions:
+                # Forge installer expects the full "<minecraft>-<forge>" version ID.
+                display = version
+                if loader == "forge":
+                    prefix = f"{mc_version}-"
+                    display = version.removeprefix(prefix)
+                self.loader_version_combo.addItem(display, userData=version)
+            self.loader_version_combo.setEnabled(True)
+            self.loader_version_status.setText("")
+        else:
+            automatic_label = (
+                "Автоматично (рекомендована)"
+                if loader == "forge"
+                else "Автоматично (остання)"
+            )
+            self.loader_version_combo.addItem(automatic_label, userData="")
+            self.loader_version_combo.setEnabled(False)
+            self.loader_version_status.setText(error)
+
+        self.install_button.setEnabled(True)
+
+    def _forget_loader_worker(self, worker: LoaderVersionOptionsWorker):
+        if worker in self._loader_workers:
+            self._loader_workers.remove(worker)
+
+    def closeEvent(self, event):
+        for worker in self._loader_workers:
+            if worker.isRunning():
+                worker.wait(9000)
+        super().closeEvent(event)
+
+
 class LauncherWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1248,11 +1922,13 @@ class LauncherWindow(QMainWindow):
             self.setWindowIcon(app_icon)
 
         self.resize(1120, 680)
+        self.setMinimumSize(1000, 620)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground)
 
         self._drag_pos = QPoint()
         self._is_maximized = False
+        self._was_maximized_before_game = None
         self.config = load_config()
         self.config.setdefault("version_aliases", {})
         self.launch_worker = None
@@ -1271,12 +1947,16 @@ class LauncherWindow(QMainWindow):
         self._available_update_info = None
         self._manual_update_check = False
         self._current_skin_image = QImage()
+        self._profile_skin_workers = {}
+        self._profile_skin_images = {}
+        self._account_avatar_labels = {}
         self._catalog_icon_labels = {}
         self._icon_bytes_cache = {}
         self._server_row_widgets = {}
-        self.all_versions_cache = []
         self.installed_versions = set()
-        self._new_account_skin_path = ""
+        self.available_mc_versions = []
+        self._sidebar_version_buttons = {}
+        self._pending_version_alias = ""
         self._catalog_mode = "modpack"
 
         self._init_ui()
@@ -1330,6 +2010,58 @@ class LauncherWindow(QMainWindow):
         tb_layout.addWidget(app_badge)
         tb_layout.addStretch()
 
+        self.profile_box = ClickableFrame()
+        self.profile_box.setObjectName("TopProfileBox")
+        self.profile_box.setFixedHeight(30)
+        self.profile_box.setCursor(Qt.PointingHandCursor)
+        self.profile_box.setToolTip("Профілі та 3D-скін")
+        self.profile_box.setStyleSheet(
+            """
+            QFrame#TopProfileBox {
+                background-color: rgba(15, 22, 36, 0.85);
+                border: 1px solid rgba(56, 189, 248, 0.35);
+                border-radius: 0px;
+            }
+            QFrame#TopProfileBox:hover {
+                background-color: rgba(30, 41, 59, 0.95);
+                border: 1px solid #38bdf8;
+            }
+            """
+        )
+        self.profile_box.clicked.connect(lambda: self._switch_page(4))
+
+        p_layout = QHBoxLayout(self.profile_box)
+        p_layout.setContentsMargins(4, 3, 10, 3)
+        p_layout.setSpacing(6)
+
+        self.avatar_badge = QPushButton(self._get_initial(self.config.get("username", "P")))
+        self.avatar_badge.setFixedSize(22, 22)
+        self.avatar_badge.setCursor(Qt.PointingHandCursor)
+        self.avatar_badge.setToolTip("Відкрити профілі")
+        self.avatar_badge.setStyleSheet(
+            "border-radius: 0px; background-color: #0284c7; color: #fff; "
+            "font-size: 11px; font-weight: 800; border: none;"
+        )
+        self.avatar_badge.clicked.connect(lambda: self._switch_page(4))
+        p_layout.addWidget(self.avatar_badge)
+
+        self.side_status_dot = QLabel("●")
+        self.side_status_dot.setStyleSheet(
+            "color: #38bdf8; font-size: 9px; border: none; background: transparent;"
+        )
+        p_layout.addWidget(self.side_status_dot)
+
+        self.side_nick_label = QLabel(self.config.get("username", "Player"))
+        self.side_nick_label.setMaximumWidth(150)
+        self.side_nick_label.setStyleSheet(
+            "color: #f8fafc; font-size: 12px; font-weight: 700; "
+            "border: none; background: transparent;"
+        )
+        p_layout.addWidget(self.side_nick_label)
+
+        tb_layout.addWidget(self.profile_box)
+        tb_layout.addSpacing(8)
+
         min_btn = QPushButton("—")
         min_btn.setObjectName("WinCtrlBtn")
         min_btn.setToolTip("Згорнути")
@@ -1358,70 +2090,70 @@ class LauncherWindow(QMainWindow):
         body_layout.setContentsMargins(0, 0, 0, 0)
         body_layout.setSpacing(0)
 
-        self.sidebar = QFrame()
+        self.sidebar = CollapsibleSidebar(collapsed_width=64, expanded_width=210)
         self.sidebar.setObjectName("Sidebar")
-        self.sidebar.setFixedWidth(225)
         side_layout = QVBoxLayout(self.sidebar)
-        side_layout.setContentsMargins(16, 22, 16, 20)
-        side_layout.setSpacing(10)
-
-        profile_box = QFrame()
-        profile_box.setStyleSheet(
-            "background-color: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255,255,255,0.06); border-radius: 12px;"
-        )
-        p_layout = QHBoxLayout(profile_box)
-        p_layout.setContentsMargins(10, 10, 10, 10)
-        p_layout.setSpacing(10)
-
-        self.avatar_badge = QPushButton(self._get_initial(self.config.get("username", "P")))
-        self.avatar_badge.setFixedSize(40, 40)
-        self.avatar_badge.setCursor(Qt.PointingHandCursor)
-        self.avatar_badge.setToolTip("Натисніть, щоб змінити аватар або обрати голову скіна")
-        self.avatar_badge.setStyleSheet(
-            "background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0ea5e9, stop:1 #10b981);"
-            "color: #ffffff; font-size: 16px; font-weight: 800; border-radius: 10px; "
-            "border: 1px solid rgba(56, 189, 248, 0.45); padding: 0px;"
-        )
-        self.avatar_badge.clicked.connect(self._on_avatar_clicked)
-        p_layout.addWidget(self.avatar_badge)
-
-        p_text = QVBoxLayout()
-        p_text.setSpacing(1)
-        self.side_nick_label = QLabel(self.config.get("username", "Player"))
-        self.side_nick_label.setStyleSheet("font-weight: 700; font-size: 13px; color: #ffffff; border: none;")
-        p_text.addWidget(self.side_nick_label)
-
-        self.side_acc_type_label = QLabel("● Офлайн акаунт")
-        self.side_acc_type_label.setStyleSheet("font-size: 11px; color: #38bdf8; border: none;")
-        p_text.addWidget(self.side_acc_type_label)
-        p_layout.addLayout(p_text)
-
-        side_layout.addWidget(profile_box)
-        side_layout.addSpacing(8)
+        side_layout.setContentsMargins(8, 14, 8, 14)
+        side_layout.setSpacing(8)
 
         self.nav_buttons = []
-        pages = [
-            "▶   Головна",
-            "📦  Мої версії",
-            "🧩  Моди та збірки",
-            "⚙   Налаштування",
+        nav_items = [
+            ("▶", "Головна"),
+            ("📦", "Мої версії"),
+            ("🧩", "Моди та збірки"),
+            ("⚙", "Налаштування"),
         ]
-        for idx, title in enumerate(pages):
-            btn = QPushButton(title)
+        for idx, (icon_text, title) in enumerate(nav_items):
+            btn = QPushButton()
             btn.setObjectName("NavBtn")
             btn.setCursor(Qt.PointingHandCursor)
             btn.setProperty("active", idx == 0)
+            btn.setMinimumHeight(42)
             btn.clicked.connect(lambda _, i=idx: self._switch_page(i))
+            self.sidebar.register_button(btn, icon_text, title)
             side_layout.addWidget(btn)
             self.nav_buttons.append(btn)
 
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet(
+            "background-color: rgba(148, 163, 184, 0.22); border: none; margin: 6px 4px;"
+        )
+        side_layout.addWidget(divider)
+
+        versions_scroll = QScrollArea()
+        versions_scroll.setWidgetResizable(True)
+        versions_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        versions_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        versions_scroll.setFrameShape(QFrame.NoFrame)
+        versions_scroll.setStyleSheet("background: transparent; border: none;")
+
+        versions_wrap = QWidget()
+        versions_wrap.setStyleSheet("background: transparent;")
+        self.side_versions_layout = QVBoxLayout(versions_wrap)
+        self.side_versions_layout.setContentsMargins(0, 2, 0, 2)
+        self.side_versions_layout.setSpacing(6)
+        self.side_versions_layout.setAlignment(Qt.AlignTop)
+        versions_scroll.setWidget(versions_wrap)
+        side_layout.addWidget(versions_scroll, stretch=1)
+
+        self.sidebar_add_version_btn = QPushButton()
+        self.sidebar_add_version_btn.setObjectName("SidebarAddVersionBtn")
+        self.sidebar_add_version_btn.setMinimumHeight(40)
+        self.sidebar_add_version_btn.setCursor(Qt.PointingHandCursor)
+        self.sidebar_add_version_btn.clicked.connect(self._open_add_version_dialog)
+        self.sidebar.register_button(self.sidebar_add_version_btn, "+", "Додати версію")
+        side_layout.addWidget(self.sidebar_add_version_btn)
+
         side_layout.addStretch()
 
-        open_folder_btn = QPushButton("📁  Відкрити папку гри")
-        open_folder_btn.setObjectName("SecondaryBtn")
-        open_folder_btn.setCursor(Qt.PointingHandCursor)
-        open_folder_btn.clicked.connect(self._open_game_folder)
-        side_layout.addWidget(open_folder_btn)
+        folder_btn = QPushButton()
+        folder_btn.setObjectName("SecondaryBtn")
+        folder_btn.setMinimumHeight(38)
+        folder_btn.setCursor(Qt.PointingHandCursor)
+        folder_btn.clicked.connect(self._open_game_folder)
+        self.sidebar.register_button(folder_btn, "📁", "Відкрити папку гри")
+        side_layout.addWidget(folder_btn)
 
         body_layout.addWidget(self.sidebar)
 
@@ -1432,27 +2164,31 @@ class LauncherWindow(QMainWindow):
         self.stack.addWidget(self._build_versions_page())        # 1 - Мої версії
         self.stack.addWidget(self._build_unified_mods_page())    # 2 - Моди та збірки
         self.stack.addWidget(self._build_settings_page())        # 3 - Налаштування
+        self.stack.addWidget(self._build_profiles_page())        # 4 - Профілі
+        self.stack.addWidget(self._build_version_workspace_page())  # 5 - Версія
 
         main_vbox.addLayout(body_layout)
 
     # === ПОВНОЕКРАННИЙ РЕЖИМ ТА ПЕРЕТЯГУВАННЯ ===
 
     def _toggle_maximize(self):
-        if self._is_maximized:
-            self._is_maximized = False
-            self.outer_shell_layout.setContentsMargins(10, 10, 10, 10)
-            self.max_btn.setText("□")
-            self.max_btn.setToolTip("На весь екран")
-            self.showNormal()
-        else:
-            self._is_maximized = True
+        self._set_maximized_state(not self._is_maximized)
+
+    def _set_maximized_state(self, maximized: bool):
+        self._is_maximized = maximized
+        if maximized:
             self.outer_shell_layout.setContentsMargins(0, 0, 0, 0)
             self.max_btn.setText("❐")
             self.max_btn.setToolTip("Відновити розмір")
             self.showMaximized()
+        else:
+            self.outer_shell_layout.setContentsMargins(10, 10, 10, 10)
+            self.max_btn.setText("□")
+            self.max_btn.setToolTip("На весь екран")
+            self.showNormal()
 
         for widget in (self.root_frame, self.title_bar, self.sidebar):
-            widget.setProperty("maximized", self._is_maximized)
+            widget.setProperty("windowMaximized", maximized)
             widget.style().unpolish(widget)
             widget.style().polish(widget)
 
@@ -1479,9 +2215,9 @@ class LauncherWindow(QMainWindow):
     def _build_play_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("Page")
-        outer_layout = QHBoxLayout(page)
+        outer_layout = QVBoxLayout(page)
         outer_layout.setContentsMargins(26, 22, 26, 24)
-        outer_layout.setSpacing(22)
+        outer_layout.setSpacing(16)
 
         left_col = QVBoxLayout()
         left_col.setSpacing(14)
@@ -1530,188 +2266,307 @@ class LauncherWindow(QMainWindow):
         srv_card_layout.addWidget(srv_scroll, stretch=1)
         left_col.addWidget(servers_card, stretch=1)
 
+        outer_layout.addLayout(left_col, stretch=1)
+
+        return page
+
+    def _build_version_workspace_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Page")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(26, 22, 26, 24)
+        layout.setSpacing(14)
+
+        header = QFrame()
+        header.setObjectName("GlassCard")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(16, 12, 16, 12)
+        header_layout.setSpacing(12)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        heading = QLabel("АКТИВНА ВЕРСІЯ")
+        heading.setStyleSheet(
+            "font-size: 10px; font-weight: 700; color: #38bdf8; "
+            "letter-spacing: 0.8px; border: none; background: transparent;"
+        )
+        title_col.addWidget(heading)
+
+        self.ws_ver_title = QLabel()
+        self.ws_ver_title.setStyleSheet(
+            "font-size: 18px; font-weight: 800; color: #f8fafc; "
+            "border: none; background: transparent;"
+        )
+        title_col.addWidget(self.ws_ver_title)
+        header_layout.addLayout(title_col, stretch=1)
+
+        open_version_dir_btn = QPushButton("📁 Відкрити папку")
+        open_version_dir_btn.setObjectName("SecondaryBtn")
+        open_version_dir_btn.setCursor(Qt.PointingHandCursor)
+        open_version_dir_btn.setMinimumHeight(42)
+        open_version_dir_btn.clicked.connect(
+            lambda: self._open_active_version_subfolder("")
+        )
+        header_layout.addWidget(open_version_dir_btn)
+
+        self.play_btn = QPushButton("▶  ГРАТИ")
+        self.play_btn.setObjectName("PlayBtn")
+        self.play_btn.setMinimumSize(205, 56)
+        self.play_btn.setCursor(Qt.PointingHandCursor)
+        self.play_btn.clicked.connect(self._on_play_or_stop_clicked)
+        self._add_glow(self.play_btn, "#10b981", blur=30)
+        header_layout.addWidget(self.play_btn)
+        layout.addWidget(header)
+
         status_row = QHBoxLayout()
         self.status_label = QLabel("Система готова до запуску")
-        self.status_label.setStyleSheet("color: #94a3b8; font-size: 13px; font-weight: 500;")
+        self.status_label.setStyleSheet(
+            "color: #94a3b8; font-size: 13px; font-weight: 500;"
+        )
         status_row.addWidget(self.status_label)
         status_row.addStretch()
 
         self.percent_label = QLabel("")
-        self.percent_label.setStyleSheet("color: #38bdf8; font-weight: 800; font-size: 13px;")
+        self.percent_label.setStyleSheet(
+            "color: #38bdf8; font-weight: 800; font-size: 13px;"
+        )
         status_row.addWidget(self.percent_label)
-        left_col.addLayout(status_row)
+        layout.addLayout(status_row)
 
         self.progress_bar = QProgressBar()
+        self.progress_bar.setFixedHeight(8)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
-        left_col.addWidget(self.progress_bar)
+        layout.addWidget(self.progress_bar)
 
-        bottom_launch_row = QHBoxLayout()
-        bottom_launch_row.setSpacing(14)
-
-        ver_card = QFrame()
-        ver_card.setObjectName("GlassCard")
-        ver_card.setMinimumHeight(106)
-        ver_card_layout = QHBoxLayout(ver_card)
-        ver_card_layout.setContentsMargins(16, 14, 18, 14)
-        ver_card_layout.setSpacing(14)
-
-        self.active_ver_icon_btn = QPushButton("🟩")
-        self.active_ver_icon_btn.setFixedSize(56, 56)
-        self.active_ver_icon_btn.setCursor(Qt.PointingHandCursor)
-        self.active_ver_icon_btn.setToolTip("Натисніть, щоб змінити іконку для цієї версії або збірки")
-        self.active_ver_icon_btn.setStyleSheet(
-            "background-color: rgba(9, 13, 22, 0.9); color: #10b981; "
-            "border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 13px; "
-            "font-size: 24px; padding: 0px;"
-        )
-        self.active_ver_icon_btn.clicked.connect(self._on_active_version_icon_clicked)
-        ver_card_layout.addWidget(self.active_ver_icon_btn)
-
-        ver_right_col = QVBoxLayout()
-        ver_right_col.setSpacing(10)
-
-        ver_top = QHBoxLayout()
-        ver_tag = QLabel("ВЕРСІЯ / ЗБІРКА MINECRAFT")
-        ver_tag.setStyleSheet("font-size: 11px; font-weight: 800; color: #38bdf8; letter-spacing: 1px;")
-        ver_top.addWidget(ver_tag)
-        ver_top.addStretch()
-
-        self.snapshots_cb = QCheckBox("Snapshots")
-        self.snapshots_cb.setStyleSheet("color: #94a3b8; font-size: 12px;")
-        self.snapshots_cb.stateChanged.connect(self._load_versions)
-        ver_top.addWidget(self.snapshots_cb)
-
-        open_ver_mods_btn = QPushButton("🧩 Моди та збірки")
-        open_ver_mods_btn.setObjectName("SecondaryBtn")
-        open_ver_mods_btn.setCursor(Qt.PointingHandCursor)
-        open_ver_mods_btn.setStyleSheet("padding: 5px 11px; font-size: 12px;")
-        open_ver_mods_btn.clicked.connect(lambda: self._switch_page(2))
-        ver_top.addWidget(open_ver_mods_btn)
-
-        manage_ver_btn = QPushButton("📦 Керувати")
-        manage_ver_btn.setObjectName("SecondaryBtn")
-        manage_ver_btn.setCursor(Qt.PointingHandCursor)
-        manage_ver_btn.setStyleSheet("padding: 5px 11px; font-size: 12px;")
-        manage_ver_btn.clicked.connect(lambda: self._switch_page(1))
-        ver_top.addWidget(manage_ver_btn)
-        ver_right_col.addLayout(ver_top)
-
-        self.version_combo = QComboBox()
-        self.version_combo.setMinimumHeight(46)
-        self.version_combo.setStyleSheet(
+        self.ws_tabs = QTabWidget()
+        self.ws_tabs.setDocumentMode(True)
+        self.ws_tabs.tabBar().setExpanding(True)
+        self.ws_tabs.setStyleSheet(
             """
-            QComboBox {
-                background-color: rgba(9, 13, 22, 0.92);
-                border: 1px solid rgba(56, 189, 248, 0.35);
-                border-radius: 11px;
-                padding: 9px 14px;
-                color: #ffffff;
-                font-size: 15px;
+            QTabWidget::pane {
+                background-color: rgba(15, 22, 36, 0.72);
+                border: 1px solid rgba(148, 163, 184, 0.18);
+                border-radius: 12px;
+                top: -1px;
+            }
+            QTabBar::tab {
+                background-color: rgba(15, 22, 36, 0.55);
+                color: #94a3b8;
+                padding: 10px 8px;
+                margin: 0px;
+                border-top-left-radius: 8px;
+                border-top-right-radius: 8px;
                 font-weight: 700;
+                font-size: 13px;
+                text-align: center;
             }
-            QComboBox:hover {
-                border: 1px solid #38bdf8;
+            QTabBar::tab:selected {
+                background-color: rgba(14, 165, 233, 0.2);
+                color: #38bdf8;
+                border: 1px solid rgba(56, 189, 248, 0.45);
+                border-bottom: none;
             }
-            QComboBox QAbstractItemView {
-                background-color: #0f1624;
-                border: 1px solid #38bdf8;
-                selection-background-color: #0284c7;
+            QTabBar::tab:hover:!selected {
                 color: #f8fafc;
-                font-size: 14px;
-                padding: 6px;
             }
             """
         )
-        self.version_combo.addItem(self.config.get("version", "1.20.4"), userData=self.config.get("version", "1.20.4"))
-        self.version_combo.currentIndexChanged.connect(self._on_version_combo_changed)
-        ver_right_col.addWidget(self.version_combo)
-        ver_card_layout.addLayout(ver_right_col, stretch=1)
 
-        bottom_launch_row.addWidget(ver_card, stretch=3)
+        self.ws_folder_lists = {}
+        folders = [
+            ("🧩 Моди", "mods"),
+            ("🎨 Ресурспаки", "resourcepacks"),
+            ("✨ Шейдери", "shaderpacks"),
+            ("📸 Скріншоти", "screenshots"),
+        ]
+        view_modes = self.config.get("ws_view_modes")
+        if not isinstance(view_modes, dict):
+            view_modes = {}
+            self.config["ws_view_modes"] = view_modes
+        if "screenshots" not in view_modes:
+            view_modes["screenshots"] = self.config.get(
+                "screenshots_view_mode",
+                "grid",
+            )
+        self.ws_view_buttons = {}
+        for tab_title, folder_name in folders:
+            tab = QWidget()
+            tab_layout = QVBoxLayout(tab)
+            tab_layout.setContentsMargins(14, 14, 14, 14)
+            tab_layout.setSpacing(10)
 
-        self.play_btn = QPushButton("▶  ГРАТИ")
-        self.play_btn.setObjectName("PlayBtn")
-        self.play_btn.setMinimumWidth(205)
-        self.play_btn.setMinimumHeight(106)
-        self.play_btn.setCursor(Qt.PointingHandCursor)
-        self.play_btn.clicked.connect(self._on_play_or_stop_clicked)
-        self._add_glow(self.play_btn, "#10b981", blur=30)
-        bottom_launch_row.addWidget(self.play_btn, stretch=1)
+            toolbar = QHBoxLayout()
+            folder_label = QLabel(f"Вміст папки: {folder_name}")
+            folder_label.setObjectName("Hint")
+            toolbar.addWidget(folder_label, stretch=1)
+            if folder_name == "mods":
+                self.mods_count_label = QLabel(
+                    "Увімкнено: 0  •  Вимкнено: 0  •  Всього: 0"
+                )
+                self.mods_count_label.setStyleSheet(
+                    "color: #38bdf8; background-color: rgba(14, 165, 233, 0.14); "
+                    "border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 6px; "
+                    "padding: 4px 10px; font-size: 11px; font-weight: 700;"
+                )
+                toolbar.addWidget(self.mods_count_label)
 
-        left_col.addLayout(bottom_launch_row)
+            default_mode = "grid" if folder_name == "screenshots" else "list"
+            current_mode = view_modes.get(folder_name, default_mode)
+            if current_mode not in ("list", "grid", "large"):
+                current_mode = default_mode
+                view_modes[folder_name] = current_mode
 
-        outer_layout.addLayout(left_col, stretch=3)
+            view_row = QHBoxLayout()
+            view_row.setSpacing(4)
+            self.ws_view_buttons[folder_name] = {}
+            for mode_key, mode_label in (
+                ("list", "☰ Список"),
+                ("grid", "▦ Сітка"),
+                ("large", "▣ Великі"),
+            ):
+                view_button = QPushButton(mode_label)
+                view_button.setCheckable(True)
+                view_button.setChecked(mode_key == current_mode)
+                view_button.setCursor(Qt.PointingHandCursor)
+                view_button.setStyleSheet(
+                    """
+                    QPushButton {
+                        background-color: #0f172a;
+                        color: #94a3b8;
+                        border: 1px solid rgba(148, 163, 184, 0.2);
+                        border-radius: 6px;
+                        padding: 5px 10px;
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+                    QPushButton:hover {
+                        color: #f8fafc;
+                        border: 1px solid rgba(56, 189, 248, 0.45);
+                    }
+                    QPushButton:checked {
+                        background-color: rgba(14, 165, 233, 0.22);
+                        color: #38bdf8;
+                        border: 1px solid #38bdf8;
+                    }
+                    """
+                )
+                view_button.clicked.connect(
+                    lambda checked, folder=folder_name, mode=mode_key:
+                    self._set_folder_view_mode(folder, mode) if checked else None
+                )
+                view_row.addWidget(view_button)
+                self.ws_view_buttons[folder_name][mode_key] = view_button
+            toolbar.addLayout(view_row)
+            toolbar.addSpacing(8)
 
-        # === ПРАВА ПАНЕЛЬ З ІНТЕРАКТИВНОЮ 3D-МОДЕЛЛЮ ===
-        skin_panel = QFrame()
-        skin_panel.setObjectName("SkinStage")
-        skin_panel.setFixedWidth(265)
-        skin_layout = QVBoxLayout(skin_panel)
-        skin_layout.setContentsMargins(18, 16, 18, 16)
-        skin_layout.setSpacing(6)
+            refresh_btn = QPushButton("↻ Оновити")
+            refresh_btn.setObjectName("SecondaryBtn")
+            refresh_btn.setCursor(Qt.PointingHandCursor)
+            refresh_btn.clicked.connect(self.refresh_version_workspace)
+            toolbar.addWidget(refresh_btn)
 
-        skin_tag = QLabel("3D ПЕРСОНАЖ")
-        skin_tag.setAlignment(Qt.AlignCenter)
-        skin_tag.setStyleSheet("font-size: 11px; font-weight: 800; color: #38bdf8; letter-spacing: 1.5px;")
-        skin_layout.addWidget(skin_tag)
+            open_folder_btn = QPushButton(f"📂 Відкрити {folder_name}")
+            open_folder_btn.setObjectName("SecondaryBtn")
+            open_folder_btn.setCursor(Qt.PointingHandCursor)
+            open_folder_btn.clicked.connect(
+                lambda _, folder=folder_name:
+                self._open_active_version_subfolder(folder)
+            )
+            toolbar.addWidget(open_folder_btn)
+            tab_layout.addLayout(toolbar)
 
-        self.skin_viewer = Skin3DViewer(skin_panel)
-        self.skin_viewer.setMinimumHeight(245)
-        skin_layout.addWidget(self.skin_viewer, stretch=1)
+            if folder_name == "mods":
+                self.mods_subtabs = QTabWidget()
+                self.mods_subtabs.setDocumentMode(True)
+                self.mods_subtabs.tabBar().setExpanding(True)
+                self.mods_subtabs.setStyleSheet(
+                    """
+                    QTabWidget::pane {
+                        background: transparent;
+                        border: none;
+                    }
+                    QTabBar::tab {
+                        background-color: rgba(15, 22, 36, 0.55);
+                        color: #94a3b8;
+                        padding: 7px 12px;
+                        margin-right: 4px;
+                        border-radius: 7px;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                    QTabBar::tab:selected {
+                        background-color: rgba(16, 185, 129, 0.18);
+                        color: #34d399;
+                        border: 1px solid rgba(16, 185, 129, 0.45);
+                    }
+                    """
+                )
 
-        rotate_hint = QLabel("↻ Потягніть мишкою • 2× клік — скинути")
-        rotate_hint.setAlignment(Qt.AlignCenter)
-        rotate_hint.setStyleSheet("font-size: 10px; color: #64748b;")
-        skin_layout.addWidget(rotate_hint)
+                list_style = """
+                    QListWidget {
+                        background-color: #090d16;
+                        border: 1px solid rgba(148, 163, 184, 0.14);
+                        border-radius: 8px;
+                        color: #e2e8f0;
+                        font-size: 13px;
+                        padding: 6px;
+                    }
+                    QListWidget::item { padding: 7px 10px; border-radius: 6px; }
+                    QListWidget::item:hover { background-color: rgba(30, 41, 59, 0.8); }
+                """
+                self.mods_enabled_list = QListWidget()
+                self.mods_disabled_list = QListWidget()
+                for mod_list in (
+                    self.mods_enabled_list,
+                    self.mods_disabled_list,
+                ):
+                    mod_list.setStyleSheet(list_style)
+                    self._apply_folder_view_style(
+                        mod_list,
+                        "mods",
+                        current_mode,
+                    )
 
-        acc_box = QFrame()
-        acc_box.setStyleSheet(
-            "background-color: rgba(9, 13, 22, 0.72); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 12px;"
-        )
-        acc_box_layout = QVBoxLayout(acc_box)
-        acc_box_layout.setContentsMargins(10, 8, 10, 8)
-        acc_box_layout.setSpacing(2)
+                self.mods_subtabs.addTab(self.mods_enabled_list, "Увімкнені (0)")
+                self.mods_subtabs.addTab(self.mods_disabled_list, "Вимкнені (0)")
+                tab_layout.addWidget(self.mods_subtabs, stretch=1)
+                self.mods_workspace_tab = tab
+                self.ws_folder_lists[folder_name] = self.mods_enabled_list
+                self.ws_tabs.addTab(tab, tab_title)
+                continue
 
-        self.skin_acc_badge_lbl = QLabel("АКТИВНИЙ АКАУНТ")
-        self.skin_acc_badge_lbl.setAlignment(Qt.AlignCenter)
-        self.skin_acc_badge_lbl.setStyleSheet("font-size: 9px; font-weight: 800; color: #38bdf8; letter-spacing: 1px; border: none;")
-        acc_box_layout.addWidget(self.skin_acc_badge_lbl)
+            folder_list = QListWidget()
+            folder_list.setStyleSheet(
+                """
+                QListWidget {
+                    background-color: #090d16;
+                    border: 1px solid rgba(148, 163, 184, 0.14);
+                    border-radius: 8px;
+                    color: #e2e8f0;
+                    font-size: 13px;
+                    padding: 6px;
+                }
+                QListWidget::item {
+                    padding: 7px 10px;
+                    border-radius: 6px;
+                }
+                QListWidget::item:hover {
+                    background-color: rgba(30, 41, 59, 0.8);
+                }
+                """
+            )
+            folder_list.setMovement(QListWidget.Static)
+            folder_list.setResizeMode(QListWidget.Adjust)
+            self._apply_folder_view_style(folder_list, folder_name, current_mode)
+            folder_list.itemDoubleClicked.connect(self._open_workspace_item)
+            tab_layout.addWidget(folder_list, stretch=1)
 
-        self.skin_nick_label = QLabel(self.config.get("username", "Player"))
-        self.skin_nick_label.setAlignment(Qt.AlignCenter)
-        self.skin_nick_label.setStyleSheet("font-size: 17px; font-weight: 800; color: #ffffff; border: none;")
-        acc_box_layout.addWidget(self.skin_nick_label)
+            self.ws_folder_lists[folder_name] = folder_list
+            self.ws_tabs.addTab(tab, tab_title)
 
-        self.skin_status_label = QLabel("Оновлення...")
-        self.skin_status_label.setObjectName("Hint")
-        self.skin_status_label.setAlignment(Qt.AlignCenter)
-        self.skin_status_label.setStyleSheet("border: none; font-size: 11px; color: #7c8ba1;")
-        acc_box_layout.addWidget(self.skin_status_label)
-
-        skin_layout.addWidget(acc_box)
-
-        switch_acc_btn = QPushButton("👤  Змінити акаунт")
-        switch_acc_btn.setObjectName("SecondaryBtn")
-        switch_acc_btn.setCursor(Qt.PointingHandCursor)
-        switch_acc_btn.clicked.connect(lambda: self._switch_page(3))
-        skin_layout.addWidget(switch_acc_btn)
-
-        upload_skin_btn = QPushButton("🖼  Змінити скін (.png)")
-        upload_skin_btn.setObjectName("SecondaryBtn")
-        upload_skin_btn.setCursor(Qt.PointingHandCursor)
-        upload_skin_btn.clicked.connect(self._choose_custom_skin)
-        skin_layout.addWidget(upload_skin_btn)
-
-        self.reset_skin_btn = QPushButton("↺  Скинути до нікнейму")
-        self.reset_skin_btn.setObjectName("SecondaryBtn")
-        self.reset_skin_btn.setCursor(Qt.PointingHandCursor)
-        self.reset_skin_btn.clicked.connect(self._reset_custom_skin)
-        self.reset_skin_btn.setVisible(bool(self.config.get("custom_skin_path")))
-        skin_layout.addWidget(self.reset_skin_btn)
-
-        outer_layout.addWidget(skin_panel, stretch=0)
-
+        layout.addWidget(self.ws_tabs, stretch=1)
+        self._update_workspace_version_title()
         return page
 
     # === ЛОГІКА СПИСКУ СЕРВЕРІВ ===
@@ -2095,9 +2950,11 @@ class LauncherWindow(QMainWindow):
             return
         self.config["version"] = ver_id
         save_config(self.config)
-        self._rebuild_version_combo()
+        self._update_workspace_version_title()
+        self._sync_sidebar_version_selection()
         self._refresh_installed_versions_manager()
         self._refresh_servers_list()
+        self._sync_installed_mods_ver_combo(preferred_ver=ver_id)
         if self._catalog_mode == "mod":
             self._apply_active_pack_filters_to_catalog()
             self._search_modrinth_catalog()
@@ -2122,8 +2979,9 @@ class LauncherWindow(QMainWindow):
 
             self.config["version_aliases"] = aliases
             save_config(self.config)
-            self._rebuild_version_combo()
+            self._update_workspace_version_title()
             self._refresh_installed_versions_manager()
+            self.refresh_sidebar_versions()
             self._sync_installed_mods_ver_combo()
 
     def _delete_installed_version(self, ver_id: str):
@@ -2131,7 +2989,7 @@ class LauncherWindow(QMainWindow):
             StyledDialog.show_message(
                 self,
                 "Версія зараз запущена",
-                "Спочатку натисни «⏹ ЗУПИНИТИ» на головній сторінці.",
+                "Спочатку натисни «⏹ ЗУПИНИТИ» на сторінці версії.",
                 "warning",
             )
             return
@@ -2156,7 +3014,16 @@ class LauncherWindow(QMainWindow):
         aliases = self.config.get("version_aliases", {})
         aliases.pop(ver_id, None)
         self.config["version_aliases"] = aliases
+        if self.config.get("version") == ver_id:
+            remaining_versions = self.installed_versions - {ver_id}
+            self.config["version"] = (
+                sorted(remaining_versions, reverse=True)[0]
+                if remaining_versions
+                else ""
+            )
         save_config(self.config)
+        self._update_workspace_version_title()
+        self.refresh_version_workspace()
 
         self._load_versions()
         StyledDialog.show_message(self, "Видалено", f"Збірку «{ver_id}» видалено.", "success")
@@ -2372,7 +3239,7 @@ class LauncherWindow(QMainWindow):
         return w
 
     def _apply_active_pack_filters_to_catalog(self):
-        """Автоматично виставляє фільтри пошуку під активну збірку на Головній."""
+        """Автоматично виставляє фільтри під активну збірку."""
         active_ver = self.config.get("version", "")
         alias = self.config.get("version_aliases", {}).get(active_ver, "")
         mc_ver, loader = detect_profile_mc_and_loader(active_ver, alias)
@@ -2650,11 +3517,14 @@ class LauncherWindow(QMainWindow):
                     aliases[installed_id] = alias_name
                     self.config["version_aliases"] = aliases
                 save_config(self.config)
+                self._update_workspace_version_title()
+                self._sync_sidebar_version_selection()
+                self.refresh_version_workspace()
             self._load_versions()
             StyledDialog.show_message(
                 self,
                 "Встановлення завершено!",
-                f"{message}\n\nЗбірку вже обрано для запуску на Головній сторінці.",
+                f"{message}\n\nЗбірку вже обрано для запуску.",
                 "success",
             )
         else:
@@ -2832,19 +3702,196 @@ class LauncherWindow(QMainWindow):
     def _on_loader_finished(self, success: bool, message: str, installed_id: str):
         for btn in self.loader_buttons:
             btn.setEnabled(True)
+        self.sidebar_add_version_btn.setEnabled(not self._is_game_running)
         self.loader_status_label.setText(message)
+        pending_alias = self._pending_version_alias
+        self._pending_version_alias = ""
 
         if success:
             self.loader_progress_bar.setValue(self.loader_progress_bar.maximum())
             if installed_id:
                 self.config["version"] = installed_id
+                if pending_alias:
+                    aliases = self.config.get("version_aliases", {})
+                    aliases[installed_id] = pending_alias
+                    self.config["version_aliases"] = aliases
                 save_config(self.config)
+                self._update_workspace_version_title()
+                self._sync_sidebar_version_selection()
+                self.refresh_version_workspace()
             self._load_versions()
             StyledDialog.show_message(self, "Готово!", message, "success")
         else:
             StyledDialog.show_message(self, "Помилка встановлення", message, "warning")
 
-    # === 3. СТОРІНКА НАЛАШТУВАНЬ ===
+    # === СТОРІНКА ПРОФІЛІВ ===
+
+    def _build_profiles_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Page")
+        layout = QHBoxLayout(page)
+        layout.setContentsMargins(26, 22, 26, 24)
+        layout.setSpacing(22)
+
+        left_col = QVBoxLayout()
+        left_col.setSpacing(14)
+
+        header_row = QHBoxLayout()
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+
+        title = QLabel("Профілі та акаунти")
+        title.setStyleSheet("font-size: 20px; font-weight: 800; color: #f8fafc;")
+        title_col.addWidget(title)
+
+        hint = QLabel("Оберіть профіль для гри або створіть новий.")
+        hint.setStyleSheet("font-size: 12px; color: #94a3b8;")
+        title_col.addWidget(hint)
+        header_row.addLayout(title_col, stretch=1)
+
+        add_profile_btn = QPushButton("+ Додати профіль")
+        add_profile_btn.setCursor(Qt.PointingHandCursor)
+        add_profile_btn.setMinimumHeight(40)
+        add_profile_btn.setStyleSheet(
+            "background-color: #0ea5e9; color: #ffffff; font-weight: 700; "
+            "border-radius: 10px; border: none; padding: 0 18px; font-size: 13px;"
+        )
+        add_profile_btn.clicked.connect(self._open_add_profile_dialog)
+        header_row.addWidget(add_profile_btn)
+        left_col.addLayout(header_row)
+
+        accounts_scroll = QScrollArea()
+        accounts_scroll.setWidgetResizable(True)
+        accounts_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        accounts_scroll.setFrameShape(QFrame.NoFrame)
+
+        self.accounts_container = QWidget()
+        self.accounts_container.setObjectName("ScrollContent")
+        self.accounts_list_layout = QVBoxLayout(self.accounts_container)
+        self.accounts_list_layout.setContentsMargins(0, 4, 0, 4)
+        self.accounts_list_layout.setSpacing(10)
+        self.accounts_list_layout.setAlignment(Qt.AlignTop)
+        accounts_scroll.setWidget(self.accounts_container)
+        left_col.addWidget(accounts_scroll, stretch=1)
+
+        layout.addLayout(left_col, stretch=1)
+
+        skin_card = QFrame()
+        skin_card.setObjectName("GlassCard")
+        skin_card.setFixedWidth(245)
+        skin_layout = QVBoxLayout(skin_card)
+        skin_layout.setContentsMargins(16, 16, 16, 16)
+        skin_layout.setSpacing(10)
+
+        skin_tag = QLabel("3D ПЕРСОНАЖ")
+        skin_tag.setAlignment(Qt.AlignCenter)
+        skin_tag.setStyleSheet("font-size: 11px; font-weight: 800; color: #38bdf8; letter-spacing: 1.2px;")
+        skin_layout.addWidget(skin_tag)
+
+        self.skin_viewer = Skin3DViewer(skin_card)
+        self.skin_viewer.setMinimumHeight(245)
+        skin_layout.addWidget(self.skin_viewer, stretch=1)
+
+        drag_hint = QLabel("↻ Потягніть мишкою • 2× клік — скинути")
+        drag_hint.setAlignment(Qt.AlignCenter)
+        drag_hint.setStyleSheet("color: #64748b; font-size: 11px;")
+        skin_layout.addWidget(drag_hint)
+
+        info_box = QFrame()
+        info_box.setStyleSheet(
+            "background-color: rgba(9, 13, 22, 0.7); border-radius: 10px; "
+            "border: 1px solid rgba(56, 189, 248, 0.25);"
+        )
+        info_layout = QVBoxLayout(info_box)
+        info_layout.setContentsMargins(10, 8, 10, 8)
+        info_layout.setSpacing(2)
+
+        self.skin_acc_badge_lbl = QLabel("АКТИВНИЙ АКАУНТ")
+        self.skin_acc_badge_lbl.setAlignment(Qt.AlignCenter)
+        self.skin_acc_badge_lbl.setStyleSheet(
+            "font-size: 10px; font-weight: 700; color: #38bdf8; letter-spacing: 0.8px; "
+            "border: none; background-color: transparent;"
+        )
+        info_layout.addWidget(self.skin_acc_badge_lbl)
+
+        self.skin_nick_label = QLabel(self.config.get("username", "Player"))
+        self.skin_nick_label.setAlignment(Qt.AlignCenter)
+        self.skin_nick_label.setStyleSheet(
+            "font-size: 17px; font-weight: 800; color: #ffffff; "
+            "border: none; background-color: transparent;"
+        )
+        info_layout.addWidget(self.skin_nick_label)
+
+        self.skin_status_label = QLabel("Оновлення...")
+        self.skin_status_label.setObjectName("Hint")
+        self.skin_status_label.setAlignment(Qt.AlignCenter)
+        self.skin_status_label.setStyleSheet(
+            "font-size: 11px; color: #7c8ba1; border: none; background-color: transparent;"
+        )
+        info_layout.addWidget(self.skin_status_label)
+        skin_layout.addWidget(info_box)
+
+        model_switch_row = QHBoxLayout()
+        model_switch_row.setSpacing(6)
+
+        self.active_classic_btn = QPushButton("Classic")
+        self.active_slim_btn = QPushButton("Slim")
+        for button, mode in (
+            (self.active_classic_btn, "classic"),
+            (self.active_slim_btn, "slim"),
+        ):
+            button.setCheckable(True)
+            button.setMinimumHeight(30)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: #090d16;
+                    border: 1px solid rgba(148, 163, 184, 0.25);
+                    border-radius: 7px;
+                    color: #94a3b8;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+                QPushButton:checked {
+                    background-color: rgba(14, 165, 233, 0.2);
+                    border: 1px solid #38bdf8;
+                    color: #f8fafc;
+                }
+                """
+            )
+            button.clicked.connect(
+                lambda checked, selected=mode: self._on_active_skin_model_changed(selected)
+                if checked
+                else self._sync_skin_model_buttons()
+            )
+            model_switch_row.addWidget(button, stretch=1)
+        skin_layout.addLayout(model_switch_row)
+
+        upload_skin_btn = QPushButton("🖼 Змінити скін (.png)")
+        upload_skin_btn.setObjectName("SecondaryBtn")
+        upload_skin_btn.setCursor(Qt.PointingHandCursor)
+        upload_skin_btn.clicked.connect(self._choose_custom_skin)
+        skin_layout.addWidget(upload_skin_btn)
+
+        avatar_btn = QPushButton("🖼 Змінити аватар")
+        avatar_btn.setObjectName("SecondaryBtn")
+        avatar_btn.setCursor(Qt.PointingHandCursor)
+        avatar_btn.clicked.connect(lambda: self._on_avatar_clicked(avatar_btn))
+        skin_layout.addWidget(avatar_btn)
+
+        self.reset_skin_btn = QPushButton("↺ Скинути до нікнейму")
+        self.reset_skin_btn.setObjectName("SecondaryBtn")
+        self.reset_skin_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_skin_btn.clicked.connect(self._reset_custom_skin)
+        self.reset_skin_btn.setVisible(bool(self.config.get("custom_skin_path")))
+        skin_layout.addWidget(self.reset_skin_btn)
+
+        layout.addWidget(skin_card)
+        self._sync_skin_model_buttons()
+        return page
+
+    # === СТОРІНКА НАЛАШТУВАНЬ ===
 
     def _build_settings_page(self) -> QWidget:
         page = QWidget()
@@ -2853,7 +3900,7 @@ class LauncherWindow(QMainWindow):
         outer.setContentsMargins(28, 22, 28, 24)
         outer.setSpacing(14)
 
-        title = QLabel("Налаштування та акаунти")
+        title = QLabel("Налаштування")
         title.setObjectName("SectionTitle")
         outer.addWidget(title)
 
@@ -2864,54 +3911,6 @@ class LauncherWindow(QMainWindow):
         layout = QVBoxLayout(scroll_content)
         layout.setContentsMargins(0, 0, 6, 0)
         layout.setSpacing(16)
-
-        acc_card = QFrame()
-        acc_card.setObjectName("GlassCard")
-        acc_layout = QVBoxLayout(acc_card)
-        acc_layout.setContentsMargins(22, 20, 22, 20)
-        acc_layout.setSpacing(12)
-
-        acc_top_row = QHBoxLayout()
-        acc_title = QLabel("АКАУНТИ (ЛІЦЕНЗІЯ MICROSOFT ТА ОФЛАЙН-ПРОФІЛІ)")
-        acc_title.setStyleSheet("font-size: 12px; font-weight: 800; color: #38bdf8; letter-spacing: 1px;")
-        acc_top_row.addWidget(acc_title)
-        acc_top_row.addStretch()
-
-        self.ms_login_btn = QPushButton("🪟  Увійти через Microsoft")
-        self.ms_login_btn.setObjectName("MsLoginBtn")
-        self.ms_login_btn.setCursor(Qt.PointingHandCursor)
-        self.ms_login_btn.clicked.connect(self._start_microsoft_login)
-        acc_top_row.addWidget(self.ms_login_btn)
-
-        acc_layout.addLayout(acc_top_row)
-
-        create_row = QHBoxLayout()
-        create_row.setSpacing(10)
-
-        self.new_acc_input = QLineEdit()
-        self.new_acc_input.setPlaceholderText("Введи нікнейм для нового офлайн-акаунту...")
-        self.new_acc_input.returnPressed.connect(self._create_offline_account)
-        create_row.addWidget(self.new_acc_input, stretch=3)
-
-        self.pick_new_skin_btn = QPushButton("🖼 Скін (.png)")
-        self.pick_new_skin_btn.setObjectName("SecondaryBtn")
-        self.pick_new_skin_btn.setCursor(Qt.PointingHandCursor)
-        self.pick_new_skin_btn.clicked.connect(self._pick_new_account_skin)
-        create_row.addWidget(self.pick_new_skin_btn)
-
-        create_btn = QPushButton("+ Створити офлайн")
-        create_btn.setObjectName("InstallBtn")
-        create_btn.setCursor(Qt.PointingHandCursor)
-        create_btn.clicked.connect(self._create_offline_account)
-        create_row.addWidget(create_btn)
-
-        acc_layout.addLayout(create_row)
-
-        self.accounts_list_layout = QVBoxLayout()
-        self.accounts_list_layout.setSpacing(8)
-        acc_layout.addLayout(self.accounts_list_layout)
-
-        layout.addWidget(acc_card)
 
         game_card = QFrame()
         game_card.setObjectName("GlassCard")
@@ -3024,19 +4023,31 @@ class LauncherWindow(QMainWindow):
         self.config["hide_to_tray_on_launch"] = bool(state)
         save_config(self.config)
 
+    def _open_add_profile_dialog(self):
+        limit_reached = self._get_offline_accounts_count() >= MAX_OFFLINE_ACCOUNTS
+        dlg = AddProfileDialog(self, offline_limit_reached=limit_reached)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+
+        if dlg.result_mode == "microsoft":
+            self._start_microsoft_login()
+        elif dlg.result_mode == "offline":
+            self._create_offline_account(
+                dlg.nick_input.text().strip(),
+                dlg.picked_skin_path,
+                skin_model=dlg.skin_model,
+            )
+
     def _start_microsoft_login(self):
         if self.ms_login_worker is not None and self.ms_login_worker.isRunning():
             return
-        self.ms_login_btn.setEnabled(False)
-        self.ms_login_btn.setText("⏳ Очікування входу у браузері...")
+        self.status_label.setText("Очікування входу через Microsoft у браузері...")
         self.ms_login_worker = MicrosoftLoginWorker()
         self.ms_login_worker.status_changed.connect(self.status_label.setText)
         self.ms_login_worker.login_finished.connect(self._on_microsoft_login_finished)
         self.ms_login_worker.start()
 
     def _on_microsoft_login_finished(self, success: bool, message: str, account_entry: dict):
-        self.ms_login_btn.setEnabled(True)
-        self.ms_login_btn.setText("🪟  Увійти через Microsoft")
         self.status_label.setText(message)
 
         if not success:
@@ -3044,6 +4055,7 @@ class LauncherWindow(QMainWindow):
             return
 
         accounts = self.config.get("accounts", [])
+        account_entry.setdefault("skin_model", "classic")
         accounts = [a for a in accounts if a.get("uuid") != account_entry["uuid"]]
         accounts.append(account_entry)
 
@@ -3052,24 +4064,35 @@ class LauncherWindow(QMainWindow):
         self.config["account_type"] = "microsoft"
         self.config["account_uuid"] = account_entry["uuid"]
         self.config["custom_skin_path"] = ""
+        self.config["custom_avatar_path"] = account_entry.get("avatar_path", "")
         save_config(self.config)
 
         self._sync_accounts_ui()
         self._refresh_skin_preview()
         StyledDialog.show_message(self, "Ліцензійний вхід", message, "success")
 
-    def _pick_new_account_skin(self):
-        file_path, _ = QFileDialog.getOpenFileName(self, "Оберіть скін", "", "Зображення PNG (*.png)")
-        if file_path:
-            stored = import_skin_to_storage(file_path)
-            self._new_account_skin_path = stored or file_path
-            self.pick_new_skin_btn.setText(f"✓ {Path(file_path).name[:14]}")
+    def _create_offline_account(
+        self,
+        username: str,
+        skin_path: str = "",
+        skin_model: str = "classic",
+    ):
+        if self._get_offline_accounts_count() >= MAX_OFFLINE_ACCOUNTS:
+            StyledDialog.show_message(
+                self,
+                "Ліміт акаунтів",
+                f"Можна створити максимум {MAX_OFFLINE_ACCOUNTS} офлайн-акаунти. "
+                "Видаліть один із наявних, щоб додати новий.",
+                "warning",
+            )
+            return
 
-    def _create_offline_account(self):
-        raw_nick = self.new_acc_input.text().strip()
+        raw_nick = username.strip()
         if len(raw_nick) < 3 or len(raw_nick) > 16 or " " in raw_nick:
             StyledDialog.show_message(self, "Некоректний нікнейм", "Від 3 до 16 символів без пробілів.", "warning")
             return
+        if skin_model not in ("classic", "slim"):
+            skin_model = "classic"
 
         accounts = self.config.get("accounts", [])
         if any(
@@ -3079,22 +4102,28 @@ class LauncherWindow(QMainWindow):
             StyledDialog.show_message(self, "Акаунт вже існує", f"Офлайн-акаунт «{raw_nick}» вже створено.", "info")
             return
 
-        new_acc = make_offline_account(raw_nick, self._new_account_skin_path)
+        stored_skin_path = (import_skin_to_storage(skin_path) or skin_path) if skin_path else ""
+        new_acc = make_offline_account(raw_nick, stored_skin_path)
+        new_acc["skin_model"] = skin_model
         accounts.append(new_acc)
         self.config["accounts"] = accounts
         self.config["username"] = new_acc["username"]
         self.config["account_type"] = "offline"
         self.config["account_uuid"] = new_acc["uuid"]
         self.config["custom_skin_path"] = new_acc["skin_path"]
+        self.config["custom_avatar_path"] = ""
         save_config(self.config)
 
-        self.new_acc_input.clear()
-        self._new_account_skin_path = ""
-        self.pick_new_skin_btn.setText("🖼 Скін (.png)")
         self._sync_accounts_ui()
         self._refresh_skin_preview()
 
+    def _get_offline_accounts_count(self) -> int:
+        accounts = self.config.get("accounts", [])
+        return sum(1 for account in accounts if account.get("type", "offline") != "microsoft")
+
     def _select_account(self, account_uuid: str):
+        if account_uuid == self.config.get("account_uuid"):
+            return
         accounts = self.config.get("accounts", [])
         target = next((a for a in accounts if a.get("uuid") == account_uuid), None)
         if not target:
@@ -3103,9 +4132,43 @@ class LauncherWindow(QMainWindow):
         self.config["account_type"] = target.get("type", "offline")
         self.config["account_uuid"] = target.get("uuid", "")
         self.config["custom_skin_path"] = target.get("skin_path", "")
+        self.config["custom_avatar_path"] = target.get("avatar_path", "")
         save_config(self.config)
         self._sync_accounts_ui()
         self._refresh_skin_preview()
+
+    def _get_active_account(self):
+        active_uuid = self.config.get("account_uuid", "")
+        active_name = self.config.get("username", "")
+        return next(
+            (
+                account
+                for account in self.config.get("accounts", [])
+                if (active_uuid and account.get("uuid") == active_uuid)
+                or (not active_uuid and account.get("username") == active_name)
+            ),
+            None,
+        )
+
+    def _on_active_skin_model_changed(self, mode: str):
+        if mode not in ("classic", "slim"):
+            return
+
+        account = self._get_active_account()
+        if account is not None:
+            account["skin_model"] = mode
+            save_config(self.config)
+
+        self.active_classic_btn.setChecked(mode == "classic")
+        self.active_slim_btn.setChecked(mode == "slim")
+        self.skin_viewer.set_slim(mode == "slim")
+
+    def _sync_skin_model_buttons(self):
+        account = self._get_active_account()
+        mode = account.get("skin_model", "classic") if account else "classic"
+        self.active_classic_btn.setChecked(mode == "classic")
+        self.active_slim_btn.setChecked(mode == "slim")
+        self.skin_viewer.set_slim(mode == "slim")
 
     def _delete_account(self, account_uuid: str):
         accounts = self.config.get("accounts", [])
@@ -3126,68 +4189,184 @@ class LauncherWindow(QMainWindow):
             self.config["account_type"] = first.get("type", "offline")
             self.config["account_uuid"] = first.get("uuid", "")
             self.config["custom_skin_path"] = first.get("skin_path", "")
+            self.config["custom_avatar_path"] = first.get("avatar_path", "")
         save_config(self.config)
         self._sync_accounts_ui()
         self._refresh_skin_preview()
 
+    def _set_account_head(self, label: QLabel, pixmap: QPixmap, username: str):
+        if pixmap.isNull():
+            label.setPixmap(QPixmap())
+            label.setText(self._get_initial(username))
+            label.setStyleSheet(
+                "background-color: #0284c7; color: #ffffff; font-size: 16px; "
+                "font-weight: 800; border-radius: 10px;"
+            )
+            return
+
+        label.setText("")
+        label.setPixmap(pixmap.scaled(44, 44, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+        label.setStyleSheet(
+            "background-color: #090d16; border-radius: 10px; "
+            "border: 1px solid rgba(56, 189, 248, 0.4);"
+        )
+
+    def _fetch_profile_skin(self, account_uuid: str, username: str):
+        if not account_uuid or account_uuid in self._profile_skin_images or account_uuid in self._profile_skin_workers:
+            return
+
+        worker = SkinFetchWorker(username=username)
+        worker.setProperty("account_uuid", account_uuid)
+        worker.skin_texture_loaded.connect(self._on_profile_skin_worker_loaded)
+        worker.finished.connect(self._on_profile_skin_worker_finished)
+        self._profile_skin_workers[account_uuid] = worker
+        worker.start()
+
+    def _on_profile_skin_worker_loaded(self, skin_img: QImage, status: str):
+        worker = self.sender()
+        if worker is None:
+            return
+        account_uuid = worker.property("account_uuid")
+        self._on_profile_skin_loaded(account_uuid, skin_img, status)
+
+    def _on_profile_skin_loaded(self, account_uuid: str, skin_img: QImage, status: str):
+        if skin_img.isNull() or status.startswith("Стандартний скін"):
+            return
+        self._profile_skin_images[account_uuid] = skin_img
+        label = self._account_avatar_labels.get(account_uuid)
+        if label is not None:
+            pixmap = render_skin_head_pixmap(skin_img, size=44)
+            username = next(
+                (
+                    acc.get("username", "Player")
+                    for acc in self.config.get("accounts", [])
+                    if acc.get("uuid") == account_uuid
+                ),
+                "Player",
+            )
+            self._set_account_head(label, pixmap, username)
+
+    def _on_profile_skin_worker_finished(self):
+        worker = self.sender()
+        if worker is None:
+            return
+        account_uuid = worker.property("account_uuid")
+        worker = self._profile_skin_workers.pop(account_uuid, None)
+        if worker is not None:
+            worker.deleteLater()
+
+    def _fetch_missing_profile_skins(self):
+        for account in self.config.get("accounts", []):
+            account_uuid = account.get("uuid", "")
+            avatar_path = account.get("avatar_path", "")
+            skin_path = account.get("skin_path", "")
+            if (
+                account_uuid
+                and account_uuid != self.config.get("account_uuid")
+                and not (avatar_path and Path(avatar_path).exists())
+                and not (skin_path and Path(skin_path).exists())
+            ):
+                self._fetch_profile_skin(account_uuid, account.get("username", ""))
+
     def _sync_accounts_ui(self):
         accounts = self.config.get("accounts", [])
+        accounts_updated = False
+        for account in accounts:
+            if "skin_model" not in account:
+                account["skin_model"] = "classic"
+                accounts_updated = True
+        if accounts_updated:
+            save_config(self.config)
+
         active_name = self.config.get("username", "Player")
         active_uuid = self.config.get("account_uuid", "")
         active_type = self.config.get("account_type", "offline")
 
         self.skin_nick_label.setText(active_name)
         self.side_nick_label.setText(active_name)
+        self.side_nick_label.setToolTip(active_name)
+        self._sync_skin_model_buttons()
         self._update_profile_avatar()
         self.reset_skin_btn.setVisible(bool(self.config.get("custom_skin_path")))
 
         if active_type == "microsoft":
-            self.side_acc_type_label.setText("● Ліцензія Microsoft")
-            self.side_acc_type_label.setStyleSheet("font-size: 11px; color: #10b981; font-weight: 700; border: none;")
+            self.side_status_dot.setStyleSheet(
+                "color: #22c55e; font-size: 9px; border: none; background: transparent;"
+            )
+            self.profile_box.setToolTip(f"Профілі та 3D-скін · Microsoft · {active_name}")
             self.skin_acc_badge_lbl.setText("ЛІЦЕНЗІЯ MICROSOFT")
-            self.skin_acc_badge_lbl.setStyleSheet("font-size: 9px; font-weight: 800; color: #10b981; letter-spacing: 1px; border: none;")
+            self.skin_acc_badge_lbl.setStyleSheet(
+                "font-size: 9px; font-weight: 800; color: #10b981; letter-spacing: 1px; "
+                "border: none; background-color: transparent;"
+            )
         else:
-            self.side_acc_type_label.setText("● Офлайн акаунт")
-            self.side_acc_type_label.setStyleSheet("font-size: 11px; color: #38bdf8; border: none;")
+            self.side_status_dot.setStyleSheet(
+                "color: #38bdf8; font-size: 9px; border: none; background: transparent;"
+            )
+            self.profile_box.setToolTip(f"Профілі та 3D-скін · Офлайн · {active_name}")
             self.skin_acc_badge_lbl.setText("АКТИВНИЙ АКАУНТ")
-            self.skin_acc_badge_lbl.setStyleSheet("font-size: 9px; font-weight: 800; color: #38bdf8; letter-spacing: 1px; border: none;")
+            self.skin_acc_badge_lbl.setStyleSheet(
+                "font-size: 9px; font-weight: 800; color: #38bdf8; letter-spacing: 1px; "
+                "border: none; background-color: transparent;"
+            )
 
         while self.accounts_list_layout.count():
             item = self.accounts_list_layout.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
+        self._account_avatar_labels = {}
+
+        if not accounts:
+            empty_label = QLabel("Профілі ще не додані. Натисніть «+ Додати профіль».")
+            empty_label.setObjectName("Hint")
+            empty_label.setWordWrap(True)
+            empty_label.setAlignment(Qt.AlignCenter)
+            self.accounts_list_layout.addWidget(empty_label)
 
         for acc in accounts:
             acc_uuid = acc.get("uuid", "")
             acc_type = acc.get("type", "offline")
             is_active = (acc_uuid == active_uuid) if active_uuid else (acc["username"] == active_name)
 
-            row = QFrame()
+            row = ClickableFrame()
             row.setObjectName("AccountRow")
             row.setProperty("selected", is_active)
+            row.setCursor(Qt.PointingHandCursor)
+            row.setToolTip("Обрати цей профіль")
+            row.clicked.connect(lambda u=acc_uuid: self._select_account(u))
+            row.setFixedHeight(74)
             row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(14, 10, 14, 10)
-            row_layout.setSpacing(12)
+            row_layout.setContentsMargins(10, 6, 10, 6)
+            row_layout.setSpacing(8)
 
-            badge = QLabel(self._get_initial(acc["username"]))
-            badge.setFixedSize(34, 34)
-            badge.setAlignment(Qt.AlignCenter)
-            if acc_type == "microsoft":
-                badge_bg = "#059669" if is_active else "#064e3b"
-                badge_fg = "#ffffff" if is_active else "#34d399"
-            else:
-                badge_bg = "#0284c7" if is_active else "#1e293b"
-                badge_fg = "#ffffff" if is_active else "#94a3b8"
-            badge.setStyleSheet(
-                f"background-color: {badge_bg}; color: {badge_fg}; font-weight: 800; border-radius: 9px;"
-            )
-            row_layout.addWidget(badge)
+            head_label = QLabel()
+            head_label.setFixedSize(44, 44)
+            head_label.setAlignment(Qt.AlignCenter)
+            row_layout.addWidget(head_label)
+
+            avatar_path = acc.get("avatar_path", "")
+            skin_path = acc.get("skin_path", "")
+            head_pixmap = QPixmap()
+            if avatar_path and Path(avatar_path).exists():
+                head_pixmap = QPixmap(avatar_path)
+            if head_pixmap.isNull() and skin_path and Path(skin_path).exists():
+                head_pixmap = render_skin_head_pixmap(QImage(skin_path), size=44)
+            if head_pixmap.isNull() and acc_uuid in self._profile_skin_images:
+                head_pixmap = render_skin_head_pixmap(self._profile_skin_images[acc_uuid], size=44)
+            if head_pixmap.isNull() and is_active and not self._current_skin_image.isNull():
+                head_pixmap = render_skin_head_pixmap(self._current_skin_image, size=44)
+
+            username = acc.get("username", "Player")
+            self._set_account_head(head_label, head_pixmap, username)
+            self._account_avatar_labels[acc_uuid] = head_label
 
             info_col = QVBoxLayout()
             info_col.setSpacing(2)
 
             type_tag = "🪟 Microsoft" if acc_type == "microsoft" else "Офлайн"
-            name_lbl = QLabel(f"{acc['username']}   [{type_tag}]   {'✓ Активний' if is_active else ''}")
+            name_lbl = QLabel(f"{username}   [{type_tag}]   {'✓ Активний' if is_active else ''}")
+            name_lbl.setMinimumWidth(0)
+            name_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             name_lbl.setStyleSheet(
                 "font-weight: 700; color: #38bdf8;" if is_active else "font-weight: 600; color: #f1f5f9;"
             )
@@ -3201,24 +4380,26 @@ class LauncherWindow(QMainWindow):
             )
             meta_lbl = QLabel(f"UUID: {uuid_short}...  |  {skin_info}")
             meta_lbl.setObjectName("Hint")
+            meta_lbl.setMinimumWidth(0)
+            meta_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             info_col.addWidget(meta_lbl)
-            row_layout.addLayout(info_col)
-            row_layout.addStretch()
-
-            if not is_active:
-                use_btn = QPushButton("Обрати")
-                use_btn.setObjectName("SecondaryBtn")
-                use_btn.setCursor(Qt.PointingHandCursor)
-                use_btn.clicked.connect(lambda _, u=acc_uuid: self._select_account(u))
-                row_layout.addWidget(use_btn)
+            row_layout.addLayout(info_col, stretch=1)
+            actions_col = QVBoxLayout()
+            actions_col.setSpacing(2)
 
             del_btn = QPushButton("Видалити")
             del_btn.setObjectName("DangerBtn")
             del_btn.setCursor(Qt.PointingHandCursor)
+            del_btn.setStyleSheet("padding: 2px 6px; font-size: 10px;")
             del_btn.clicked.connect(lambda _, u=acc_uuid: self._delete_account(u))
-            row_layout.addWidget(del_btn)
+            actions_col.addWidget(del_btn)
+            row_layout.addLayout(actions_col)
 
             self.accounts_list_layout.addWidget(row)
+
+        self.accounts_list_layout.addStretch()
+        if self.stack.currentIndex() == 4:
+            self._fetch_missing_profile_skins()
 
     def _refresh_skin_preview(self):
         username = self.config.get("username", "Steve")
@@ -3230,16 +4411,36 @@ class LauncherWindow(QMainWindow):
 
         self.skin_status_label.setText("Оновлення...")
         self.skin_worker = SkinFetchWorker(username=username, custom_skin_path=custom_path)
+        active_uuid = self.config.get("account_uuid", "")
+        self.skin_worker.setProperty("account_uuid", active_uuid)
         self.skin_worker.skin_texture_loaded.connect(self._on_skin_texture_loaded)
         self.skin_worker.start()
 
     def _on_skin_texture_loaded(self, skin_img: QImage, status_text: str):
+        worker = self.sender()
+        account_uuid = (
+            worker.property("account_uuid")
+            if worker is not None
+            else self.config.get("account_uuid", "")
+        )
+        if account_uuid != self.config.get("account_uuid", ""):
+            self._on_profile_skin_loaded(account_uuid, skin_img, status_text)
+            return
+
         self._current_skin_image = skin_img
         self.skin_status_label.setText(status_text)
         self.skin_viewer.set_skin_image(skin_img)
+        self._sync_skin_model_buttons()
+        active_uuid = self.config.get("account_uuid", "")
+        if active_uuid and not skin_img.isNull():
+            self._profile_skin_images[active_uuid] = skin_img
+            head_label = self._account_avatar_labels.get(active_uuid)
+            if head_label is not None:
+                head_pixmap = render_skin_head_pixmap(skin_img, size=44)
+                self._set_account_head(head_label, head_pixmap, self.config.get("username", "Player"))
         self._update_profile_avatar()
 
-    def _on_avatar_clicked(self):
+    def _on_avatar_clicked(self, anchor=None):
         menu = QMenu(self)
         menu.setStyleSheet(
             """
@@ -3265,7 +4466,8 @@ class LauncherWindow(QMainWindow):
         pick_img_action = menu.addAction("🖼  Обрати зображення аватара...")
         use_head_action = menu.addAction("🧑  Використовувати голову скіна")
 
-        action = menu.exec_(self.avatar_badge.mapToGlobal(QPoint(0, self.avatar_badge.height() + 4)))
+        anchor = anchor or self.avatar_badge
+        action = menu.exec_(anchor.mapToGlobal(QPoint(0, anchor.height() + 4)))
         if action == pick_img_action:
             self._choose_custom_avatar()
         elif action == use_head_action:
@@ -3285,7 +4487,7 @@ class LauncherWindow(QMainWindow):
                 acc["avatar_path"] = stored_path
         self.config["custom_avatar_path"] = stored_path
         save_config(self.config)
-        self._update_profile_avatar()
+        self._sync_accounts_ui()
 
     def _use_skin_head_as_avatar(self):
         active_uuid = self.config.get("account_uuid")
@@ -3294,7 +4496,7 @@ class LauncherWindow(QMainWindow):
                 acc["avatar_path"] = ""
         self.config["custom_avatar_path"] = ""
         save_config(self.config)
-        self._update_profile_avatar()
+        self._sync_accounts_ui()
 
     def _update_profile_avatar(self):
         active_name = self.config.get("username", "Player")
@@ -3310,26 +4512,26 @@ class LauncherWindow(QMainWindow):
             pix = QPixmap(avatar_path)
             if not pix.isNull():
                 scaled = pix.scaled(
-                    40, 40,
+                    22, 22,
                     Qt.KeepAspectRatioByExpanding,
                     Qt.SmoothTransformation,
                 )
                 self.avatar_badge.setText("")
                 self.avatar_badge.setIcon(QIcon(scaled))
-                self.avatar_badge.setIconSize(scaled.size())
+                self.avatar_badge.setIconSize(QSize(22, 22))
                 self.avatar_badge.setStyleSheet(
-                    "background-color: #090d16; border-radius: 10px; "
+                    "background-color: #090d16; border-radius: 0px; "
                     "border: 1px solid #38bdf8; padding: 0px;"
                 )
                 return
 
-        head_pix = render_skin_head_pixmap(self._current_skin_image, size=38)
+        head_pix = render_skin_head_pixmap(self._current_skin_image, size=22)
         if not head_pix.isNull():
             self.avatar_badge.setText("")
             self.avatar_badge.setIcon(QIcon(head_pix))
-            self.avatar_badge.setIconSize(head_pix.size())
+            self.avatar_badge.setIconSize(QSize(22, 22))
             self.avatar_badge.setStyleSheet(
-                "background-color: #090d16; border-radius: 10px; "
+                "background-color: #090d16; border-radius: 0px; "
                 "border: 1px solid rgba(56, 189, 248, 0.55); padding: 0px;"
             )
             return
@@ -3338,7 +4540,7 @@ class LauncherWindow(QMainWindow):
         self.avatar_badge.setText(self._get_initial(active_name))
         self.avatar_badge.setStyleSheet(
             "background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0ea5e9, stop:1 #10b981);"
-            "color: #ffffff; font-size: 16px; font-weight: 800; border-radius: 10px; "
+            "color: #ffffff; font-size: 11px; font-weight: 800; border-radius: 0px; "
             "border: 1px solid rgba(56, 189, 248, 0.45); padding: 0px;"
         )
 
@@ -3383,6 +4585,35 @@ class LauncherWindow(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
+        if index == 5:
+            self.refresh_version_workspace()
+
+        if index == 4:
+            self.profile_box.setStyleSheet(
+                """
+                QFrame#TopProfileBox {
+                    background-color: rgba(14, 165, 233, 0.22);
+                    border: 1px solid #38bdf8;
+                    border-radius: 0px;
+                }
+                """
+            )
+            self._fetch_missing_profile_skins()
+        else:
+            self.profile_box.setStyleSheet(
+                """
+                QFrame#TopProfileBox {
+                    background-color: rgba(15, 22, 36, 0.85);
+                    border: 1px solid rgba(56, 189, 248, 0.35);
+                    border-radius: 0px;
+                }
+                QFrame#TopProfileBox:hover {
+                    background-color: rgba(30, 41, 59, 0.95);
+                    border: 1px solid #38bdf8;
+                }
+                """
+            )
+
         if index == 2:
             if self._catalog_mode == "installed":
                 self._sync_installed_mods_ver_combo()
@@ -3390,64 +4621,159 @@ class LauncherWindow(QMainWindow):
                 self._apply_active_pack_filters_to_catalog()
                 self._search_modrinth_catalog()
 
+    def refresh_sidebar_versions(self):
+        if not hasattr(self, "side_versions_layout"):
+            return
+
+        self.sidebar.clear_version_buttons()
+        self._sidebar_version_buttons = {}
+        while self.side_versions_layout.count():
+            item = self.side_versions_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        aliases = self.config.get("version_aliases", {})
+        active_version = self.config.get("version", "")
+        for ver_id in sorted(self.installed_versions, reverse=True):
+            display_name = self._get_version_display_name(ver_id)
+            alias = aliases.get(ver_id, "").strip()
+            _, loader = detect_profile_mc_and_loader(ver_id, alias)
+            if alias and ("(" in alias or "pack" in ver_id.lower()):
+                icon_text = "📦"
+            elif loader == "fabric":
+                icon_text = "🧩"
+            elif loader in ("forge", "neoforge"):
+                icon_text = "⚒"
+            elif loader == "quilt":
+                icon_text = "🧶"
+            else:
+                icon_text = "🟩"
+
+            button = QPushButton()
+            button.setObjectName("SidebarVersionBtn")
+            button.setCheckable(True)
+            button.setChecked(ver_id == active_version)
+            button.setFixedHeight(40)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setEnabled(
+                not self._is_game_running or ver_id == active_version
+            )
+            button.setContextMenuPolicy(Qt.CustomContextMenu)
+            button.customContextMenuRequested.connect(
+                lambda position, selected_version=ver_id, version_button=button:
+                self._show_sidebar_version_menu(selected_version, version_button, position)
+            )
+
+            icon_path = GAME_DIR / "versions" / ver_id / "icon.png"
+            version_icon = QIcon(str(icon_path)) if icon_path.exists() else QIcon()
+            has_icon = not version_icon.isNull()
+            if has_icon:
+                button.setIcon(version_icon)
+                button.setIconSize(QSize(26, 26))
+
+            button.clicked.connect(
+                lambda _, selected_version=ver_id:
+                self._select_version_from_sidebar(selected_version)
+            )
+            self.sidebar.register_version_button(
+                button,
+                "" if has_icon else icon_text,
+                display_name,
+                has_icon,
+            )
+            self.side_versions_layout.addWidget(button)
+            self._sidebar_version_buttons[ver_id] = button
+
+        self._update_workspace_version_title()
+        if hasattr(self, "sidebar_add_version_btn"):
+            self.sidebar_add_version_btn.setEnabled(
+                not self._is_game_running
+                and not (self.loader_worker is not None and self.loader_worker.isRunning())
+            )
+
+    def _sync_sidebar_version_selection(self):
+        active_version = self.config.get("version", "")
+        for ver_id, button in self._sidebar_version_buttons.items():
+            button.setChecked(ver_id == active_version)
+            button.setEnabled(
+                not self._is_game_running or ver_id == active_version
+            )
+
+    def _select_version_from_sidebar(self, ver_id: str):
+        if self._is_game_running:
+            if ver_id != self.config.get("version", ""):
+                return
+        elif ver_id != self.config.get("version", ""):
+            self._select_version_from_manager(ver_id)
+        self._sync_sidebar_version_selection()
+        self._switch_page(5)
+
+    def _open_add_version_dialog(self):
+        if self._is_game_running:
+            return
+
+        if self.loader_worker is not None and self.loader_worker.isRunning():
+            StyledDialog.show_message(
+                self,
+                "Встановлення вже триває",
+                "Зачекай, доки завершиться поточне встановлення версії або ядра.",
+                "info",
+            )
+            return
+
+        mc_versions = list(self.available_mc_versions)
+        if not mc_versions and hasattr(self, "loader_mc_version_combo"):
+            mc_versions = [
+                self.loader_mc_version_combo.itemText(index)
+                for index in range(self.loader_mc_version_combo.count())
+            ]
+        if not mc_versions:
+            mc_versions = [self.config.get("version", "1.20.4")]
+
+        dialog = AddVersionDialog(mc_versions, self)
+        if dialog.exec_() != QDialog.Accepted:
+            return
+
+        mc_version = dialog.selected_version
+        if dialog.selected_loader == "vanilla" and mc_version in self.installed_versions:
+            if dialog.custom_name:
+                aliases = self.config.get("version_aliases", {})
+                aliases[mc_version] = dialog.custom_name
+                self.config["version_aliases"] = aliases
+                save_config(self.config)
+                self._update_workspace_version_title()
+                self._refresh_installed_versions_manager()
+                self.refresh_sidebar_versions()
+            self._select_version_from_sidebar(mc_version)
+            return
+
+        self._pending_version_alias = dialog.custom_name
+        self.sidebar_add_version_btn.setEnabled(False)
+        for button in self.loader_buttons:
+            button.setEnabled(False)
+        self.loader_progress_bar.setValue(0)
+        self.loader_status_label.setText(
+            f"Підготовка {dialog.selected_loader.capitalize()} для Minecraft {mc_version}..."
+        )
+        self.status_label.setText(self.loader_status_label.text())
+
+        self.loader_worker = ModLoaderInstallWorker(
+            loader_type=dialog.selected_loader,
+            mc_version=mc_version,
+            loader_version=dialog.selected_loader_version,
+        )
+        self.loader_worker.status_changed.connect(self.loader_status_label.setText)
+        self.loader_worker.status_changed.connect(self.status_label.setText)
+        self.loader_worker.progress_changed.connect(self._on_loader_progress)
+        self.loader_worker.install_finished.connect(self._on_loader_finished)
+        self.loader_worker.start()
+
     def _load_versions(self):
-        include_snapshots = getattr(self, "snapshots_cb", None) and self.snapshots_cb.isChecked()
-        self.version_worker = VersionFetchWorker(include_snapshots=include_snapshots)
+        self.version_worker = VersionFetchWorker(include_snapshots=False)
         self.version_worker.versions_loaded.connect(self._on_versions_loaded)
         self.version_worker.start()
 
-    def _update_active_version_icon(self):
-        if not hasattr(self, "active_ver_icon_btn"):
-            return
-
-        ver_id = self.config.get("version", "")
-        if not ver_id:
-            return
-
-        icon_path = GAME_DIR / "versions" / ver_id / "icon.png"
-        if icon_path.exists():
-            pix = QPixmap(str(icon_path))
-            if not pix.isNull():
-                scaled = pix.scaled(
-                    52, 52,
-                    Qt.KeepAspectRatioByExpanding,
-                    Qt.SmoothTransformation,
-                )
-                self.active_ver_icon_btn.setText("")
-                self.active_ver_icon_btn.setIcon(QIcon(scaled))
-                self.active_ver_icon_btn.setIconSize(QSize(52, 52))
-                self.active_ver_icon_btn.setStyleSheet(
-                    "background-color: #090d16; border-radius: 13px; "
-                    "border: 1px solid #38bdf8; padding: 0px;"
-                )
-                return
-
-        alias = self.config.get("version_aliases", {}).get(ver_id, "")
-        _, prof_loader = detect_profile_mc_and_loader(ver_id, alias)
-        v_low = ver_id.lower()
-
-        if alias and ("(" in alias or "pack" in v_low):
-            emoji, border_col = "📦", "#a855f7"
-        elif prof_loader == "fabric":
-            emoji, border_col = "🧩", "#38bdf8"
-        elif prof_loader in ("forge", "neoforge"):
-            emoji, border_col = "⚒️", "#f59e0b"
-        else:
-            emoji, border_col = "🟩", "#10b981"
-
-        self.active_ver_icon_btn.setIcon(QIcon())
-        self.active_ver_icon_btn.setText(emoji)
-        self.active_ver_icon_btn.setStyleSheet(
-            f"background-color: rgba(9, 13, 22, 0.9); color: {border_col}; "
-            f"border: 1px solid {border_col}; border-radius: 13px; "
-            "font-size: 24px; padding: 0px;"
-        )
-
-    def _on_active_version_icon_clicked(self):
-        ver_id = self.config.get("version", "")
-        if not ver_id:
-            return
-
+    def _show_sidebar_version_menu(self, ver_id: str, button: QPushButton, position: QPoint):
         menu = QMenu(self)
         menu.setStyleSheet(
             """
@@ -3470,14 +4796,471 @@ class LauncherWindow(QMainWindow):
             }
             """
         )
-        pick_action = menu.addAction("🖼  Обрати власну іконку для цієї версії...")
+        pick_action = menu.addAction("🖼  Обрати власну іконку...")
         reset_action = menu.addAction("↺  Скинути іконку за замовчуванням")
 
-        action = menu.exec_(self.active_ver_icon_btn.mapToGlobal(QPoint(0, -76)))
+        action = menu.exec_(button.mapToGlobal(position))
         if action == pick_action:
             self._choose_custom_version_icon(ver_id)
         elif action == reset_action:
             self._reset_custom_version_icon(ver_id)
+
+    def _update_workspace_version_title(self):
+        if not hasattr(self, "ws_ver_title"):
+            return
+
+        ver_id = self.config.get("version", "").strip()
+        self.ws_ver_title.setText(
+            self._get_version_display_name(ver_id)
+            if ver_id
+            else "Версію не обрано"
+        )
+
+    def _get_folder_view_mode(self, folder_name: str) -> str:
+        defaults = {
+            "mods": "list",
+            "resourcepacks": "list",
+            "shaderpacks": "list",
+            "screenshots": "grid",
+        }
+        view_modes = self.config.get("ws_view_modes", {})
+        mode = view_modes.get(folder_name, defaults.get(folder_name, "list"))
+        return mode if mode in ("list", "grid", "large") else defaults.get(folder_name, "list")
+
+    def _set_folder_view_mode(self, folder_name: str, mode: str):
+        if mode not in ("list", "grid", "large"):
+            return
+
+        view_modes = self.config.setdefault("ws_view_modes", {})
+        if not isinstance(view_modes, dict):
+            view_modes = {}
+            self.config["ws_view_modes"] = view_modes
+        view_modes[folder_name] = mode
+        if folder_name == "screenshots":
+            self.config["screenshots_view_mode"] = mode
+        save_config(self.config)
+        for button_mode, button in self.ws_view_buttons.get(folder_name, {}).items():
+            button.setChecked(button_mode == mode)
+
+        folder_list = self.ws_folder_lists.get(folder_name)
+        if folder_list is None:
+            return
+        if folder_name == "mods":
+            for mod_list in (self.mods_enabled_list, self.mods_disabled_list):
+                self._apply_folder_view_style(mod_list, folder_name, mode)
+        else:
+            self._apply_folder_view_style(folder_list, folder_name, mode)
+
+        ver_id = self.config.get("version", "").strip()
+        if ver_id:
+            self._populate_workspace_folder(ver_id, folder_name, folder_list)
+
+    @staticmethod
+    def _apply_folder_view_style(
+        folder_list: QListWidget,
+        folder_name: str,
+        mode: str,
+    ):
+        if mode not in ("list", "grid", "large"):
+            mode = "grid" if folder_name == "screenshots" else "list"
+
+        folder_list.setMovement(QListWidget.Static)
+        folder_list.setWordWrap(mode != "list")
+        if mode == "list":
+            folder_list.setViewMode(QListWidget.ListMode)
+            folder_list.setWrapping(False)
+            folder_list.setFlow(QListWidget.TopToBottom)
+            icon_size = (
+                QSize(96, 54)
+                if folder_name == "screenshots"
+                else QSize(36, 36) if folder_name == "mods"
+                else QSize(32, 32)
+            )
+            folder_list.setIconSize(icon_size)
+            folder_list.setGridSize(QSize())
+            folder_list.setSpacing(4)
+            return
+
+        folder_list.setViewMode(QListWidget.IconMode)
+        folder_list.setWrapping(True)
+        folder_list.setFlow(QListWidget.LeftToRight)
+        folder_list.setSpacing(10 if mode == "large" else 8)
+
+        if folder_name == "screenshots":
+            if mode == "large":
+                folder_list.setIconSize(QSize(320, 180))
+                folder_list.setGridSize(QSize(344, 224))
+            else:
+                folder_list.setIconSize(QSize(192, 108))
+                folder_list.setGridSize(QSize(212, 148))
+        elif folder_name == "mods":
+            if mode == "large":
+                folder_list.setIconSize(QSize(56, 56))
+                folder_list.setGridSize(QSize(210, 178))
+            else:
+                folder_list.setIconSize(QSize(42, 42))
+                folder_list.setGridSize(QSize(156, 142))
+        elif mode == "large":
+            folder_list.setIconSize(QSize(96, 96))
+            folder_list.setGridSize(QSize(185, 160))
+        else:
+            folder_list.setIconSize(QSize(64, 64))
+            folder_list.setGridSize(QSize(145, 126))
+
+    def _populate_screenshots_list(
+        self,
+        folder_list: QListWidget,
+        screenshots_dir: Path,
+    ):
+        folder_list.clear()
+        if not screenshots_dir.is_dir():
+            folder_list.addItem("Папка «screenshots» ще не створена.")
+            return
+
+        try:
+            entries = sorted(
+                screenshots_dir.iterdir(),
+                key=lambda entry: entry.name.casefold(),
+            )
+        except OSError as exc:
+            folder_list.addItem(f"Не вдалося прочитати папку: {exc}")
+            return
+
+        image_extensions = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        screenshots = [
+            entry
+            for entry in entries
+            if entry.is_file() and entry.suffix.lower() in image_extensions
+        ]
+        if not screenshots:
+            folder_list.addItem("У папці «screenshots» поки немає зображень.")
+            return
+
+        mode = self._get_folder_view_mode("screenshots")
+        thumb_sizes = {
+            "list": QSize(96, 54),
+            "grid": QSize(192, 108),
+            "large": QSize(320, 180),
+        }
+        thumb_size = thumb_sizes.get(mode, thumb_sizes["grid"])
+        for entry in screenshots:
+            item = QListWidgetItem(entry.name)
+            item.setData(Qt.UserRole, str(entry))
+            item.setToolTip(str(entry))
+            pixmap = QPixmap(str(entry))
+            if not pixmap.isNull():
+                item.setIcon(
+                    QIcon(
+                        pixmap.scaled(
+                            thumb_size,
+                            Qt.KeepAspectRatio,
+                            Qt.SmoothTransformation,
+                        )
+                    )
+                )
+            if mode != "list":
+                item.setTextAlignment(Qt.AlignHCenter | Qt.AlignBottom)
+            folder_list.addItem(item)
+
+    def refresh_version_workspace(self):
+        if not hasattr(self, "ws_folder_lists"):
+            return
+
+        self._update_workspace_version_title()
+        ver_id = self.config.get("version", "").strip()
+        for folder_name, folder_list in self.ws_folder_lists.items():
+            if not ver_id:
+                if folder_name == "mods":
+                    self.mods_enabled_list.clear()
+                    self.mods_disabled_list.clear()
+                    message = "Спочатку виберіть версію на бічній панелі."
+                    self.mods_enabled_list.addItem(message)
+                    self.mods_disabled_list.addItem(message)
+                    self._update_mods_counts(0, 0)
+                    continue
+                folder_list.clear()
+                folder_list.addItem("Спочатку виберіть версію на бічній панелі.")
+                continue
+            self._populate_workspace_folder(ver_id, folder_name, folder_list)
+
+    def _populate_workspace_folder(
+        self,
+        ver_id: str,
+        folder_name: str,
+        folder_list: QListWidget,
+    ):
+        folder_list.clear()
+        target_dir = get_version_game_dir(ver_id) / folder_name
+        if folder_name == "mods":
+            self._populate_version_mods(ver_id, target_dir)
+            return
+        if folder_name == "screenshots":
+            self._populate_screenshots_list(folder_list, target_dir)
+            return
+
+        if not target_dir.is_dir():
+            folder_list.addItem(f"Папка «{folder_name}» ще не створена.")
+            return
+
+        try:
+            entries = sorted(target_dir.iterdir(), key=lambda entry: entry.name.casefold())
+        except OSError as exc:
+            folder_list.addItem(f"Не вдалося прочитати папку: {exc}")
+            return
+
+        if not entries:
+            folder_list.addItem(f"Папка «{folder_name}» поки порожня.")
+            return
+
+        mode = self._get_folder_view_mode(folder_name)
+        pack_icon_size = {
+            "list": 32,
+            "grid": 64,
+            "large": 96,
+        }[mode]
+        for entry in entries:
+            item = QListWidgetItem(entry.name)
+            item.setData(Qt.UserRole, str(entry))
+            item.setToolTip(str(entry))
+            if folder_name in ("resourcepacks", "shaderpacks"):
+                icon = extract_pack_icon(entry, size=pack_icon_size)
+                if not icon.isNull():
+                    item.setIcon(icon)
+            if mode != "list":
+                item.setTextAlignment(Qt.AlignHCenter | Qt.AlignBottom)
+            folder_list.addItem(item)
+
+    def _populate_version_mods(self, ver_id: str, mods_dir: Path):
+        self.mods_enabled_list.clear()
+        self.mods_disabled_list.clear()
+        enabled_count = 0
+        disabled_count = 0
+
+        if not mods_dir.is_dir():
+            self.mods_enabled_list.addItem("Папка «mods» ще не створена.")
+            self.mods_disabled_list.addItem("Папка «mods» ще не створена.")
+            self._update_mods_counts(0, 0)
+            return
+
+        mode = self._get_folder_view_mode("mods")
+        item_sizes = {
+            "list": QSize(0, 58),
+            "grid": QSize(144, 130),
+            "large": QSize(198, 166),
+        }
+        for mod in list_mods_for_version(ver_id):
+            enabled = mod["enabled"]
+            target_list = (
+                self.mods_enabled_list if enabled else self.mods_disabled_list
+            )
+            if enabled:
+                enabled_count += 1
+            else:
+                disabled_count += 1
+
+            item = QListWidgetItem()
+            item.setSizeHint(item_sizes[mode])
+            item.setToolTip(mod["filename"])
+            target_list.addItem(item)
+            target_list.setItemWidget(
+                item,
+                self._build_version_mod_row(mod, mode),
+            )
+
+        if enabled_count == 0:
+            self.mods_enabled_list.addItem("Немає увімкнених модів.")
+        if disabled_count == 0:
+            self.mods_disabled_list.addItem("Немає вимкнених модів.")
+        self._update_mods_counts(enabled_count, disabled_count)
+
+    def _update_mods_counts(self, enabled_count: int, disabled_count: int):
+        total = enabled_count + disabled_count
+        self.mods_count_label.setText(
+            f"Увімкнено: {enabled_count}  •  "
+            f"Вимкнено: {disabled_count}  •  Всього: {total}"
+        )
+        self.mods_subtabs.setTabText(0, f"Увімкнені ({enabled_count})")
+        self.mods_subtabs.setTabText(1, f"Вимкнені ({disabled_count})")
+        mods_tab_index = self.ws_tabs.indexOf(self.mods_workspace_tab)
+        if mods_tab_index >= 0:
+            self.ws_tabs.setTabText(mods_tab_index, f"🧩 Моди ({total})")
+
+    def _build_version_mod_row(self, mod: dict, mode: str) -> QWidget:
+        enabled = mod["enabled"]
+        is_grid = mode in ("grid", "large")
+        icon_size = 56 if mode == "large" else 42 if mode == "grid" else 36
+
+        row = QFrame()
+        row.setObjectName("AccountRow")
+        row.setProperty("selected", enabled)
+        row.setStyleSheet(
+            "QFrame#AccountRow { background-color: rgba(15, 22, 36, 0.72); "
+            "border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 8px; }"
+            if is_grid
+            else "QFrame#AccountRow { background: transparent; border: none; }"
+        )
+
+        icon_label = QLabel()
+        icon_label.setFixedSize(icon_size, icon_size)
+        icon_label.setAlignment(Qt.AlignCenter)
+        pixmap = QPixmap()
+        if mod["icon_bytes"] and pixmap.loadFromData(mod["icon_bytes"]):
+            icon_label.setPixmap(
+                pixmap.scaled(
+                    icon_size,
+                    icon_size,
+                    Qt.KeepAspectRatio,
+                    Qt.SmoothTransformation,
+                )
+            )
+            icon_label.setStyleSheet("border: none;")
+        else:
+            icon_label.setText("🧩" if enabled else "💤")
+            icon_label.setStyleSheet(
+                f"font-size: {max(16, icon_size // 2)}px; color: #64748b; border: none;"
+            )
+
+        version_text = f"v{mod['mod_version']}" if mod["mod_version"] else ""
+        name_label = QLabel(
+            "  ".join(part for part in (mod["name"], version_text) if part)
+        )
+        name_label.setStyleSheet(
+            "font-weight: 700; font-size: 11px; color: #e2e8f0; border: none;"
+            if enabled and is_grid
+            else "font-weight: 600; font-size: 11px; color: #64748b; border: none;"
+            if is_grid
+            else "font-weight: 700; font-size: 14px; color: #ffffff; border: none;"
+            if enabled
+            else "font-weight: 600; font-size: 14px; color: #64748b; border: none;"
+        )
+
+        toggle_btn = QPushButton("Увімкнено" if enabled else "Вимкнено")
+        toggle_btn.setCursor(Qt.PointingHandCursor)
+        toggle_btn.setFixedHeight(28 if not is_grid else 26)
+        toggle_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(16, 185, 129, 0.2); "
+            "border: 1px solid #10b981; border-radius: 6px; color: #34d399; "
+            "font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background-color: rgba(16, 185, 129, 0.32); }"
+            if enabled
+            else "QPushButton { background-color: rgba(100, 116, 139, 0.18); "
+            "border: 1px solid #475569; border-radius: 6px; color: #94a3b8; "
+            "font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background-color: rgba(100, 116, 139, 0.3); }"
+        )
+        toggle_btn.clicked.connect(
+            lambda _, mod_path=mod["path"]: self._toggle_version_mod(mod_path)
+        )
+
+        if is_grid:
+            row_layout = QVBoxLayout(row)
+            row_layout.setContentsMargins(8, 8, 8, 8)
+            row_layout.setSpacing(6)
+            row_layout.addWidget(icon_label, alignment=Qt.AlignHCenter)
+            name_label.setWordWrap(True)
+            name_label.setAlignment(Qt.AlignCenter)
+            row_layout.addWidget(name_label, stretch=1)
+            row_layout.addWidget(toggle_btn)
+        else:
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(8, 4, 10, 4)
+            row_layout.setSpacing(10)
+            row_layout.addWidget(icon_label)
+            row_layout.addWidget(name_label, stretch=1)
+            toggle_btn.setFixedWidth(112)
+            row_layout.addWidget(toggle_btn)
+        return row
+
+    def _toggle_version_mod(self, mod_path: Path):
+        if not mod_path.exists():
+            self.refresh_version_workspace()
+            return
+
+        name = mod_path.name
+        if name.lower().endswith(".jar.disabled"):
+            target = mod_path.with_name(name[:-len(".disabled")])
+        elif name.lower().endswith(".jar"):
+            target = mod_path.with_name(name + ".disabled")
+        else:
+            return
+
+        if target.exists():
+            StyledDialog.show_message(
+                self,
+                "Файл уже існує",
+                f"Не вдалося змінити стан мода: файл «{target.name}» вже є.",
+                "warning",
+            )
+            self.refresh_version_workspace()
+            return
+
+        try:
+            toggle_mod_state(mod_path)
+        except OSError as exc:
+            StyledDialog.show_message(
+                self,
+                "Помилка перемикання мода",
+                f"Не вдалося змінити стан мода:\n{exc}",
+                "error",
+            )
+            return
+
+        self.refresh_version_workspace()
+
+    def _open_active_version_subfolder(self, subfolder: str):
+        ver_id = self.config.get("version", "").strip()
+        if not ver_id:
+            StyledDialog.show_message(
+                self,
+                "Оберіть версію",
+                "Спочатку виберіть версію гри на бічній панелі.",
+                "info",
+            )
+            return
+
+        target = get_version_game_dir(ver_id)
+        if subfolder:
+            target /= subfolder
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            StyledDialog.show_message(
+                self,
+                "Не вдалося відкрити папку",
+                f"Не вдалося створити папку:\n{exc}",
+                "error",
+            )
+            return
+
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            StyledDialog.show_message(
+                self,
+                "Не вдалося відкрити папку",
+                f"Не вдалося відкрити:\n{target}",
+                "error",
+            )
+
+    def _open_workspace_item(self, item: QListWidgetItem):
+        item_path = item.data(Qt.UserRole)
+        if not item_path:
+            return
+
+        target = Path(item_path)
+        if not target.exists():
+            StyledDialog.show_message(
+                self,
+                "Файл більше не існує",
+                f"Онови список вмісту папки:\n{target}",
+                "info",
+            )
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            StyledDialog.show_message(
+                self,
+                "Не вдалося відкрити файл",
+                f"Не вдалося відкрити:\n{target}",
+                "error",
+            )
 
     def _choose_custom_version_icon(self, ver_id: str):
         file_path, _ = QFileDialog.getOpenFileName(
@@ -3504,8 +5287,8 @@ class LauncherWindow(QMainWindow):
         else:
             shutil.copy2(file_path, dest_icon)
 
-        self._update_active_version_icon()
         self._refresh_installed_versions_manager()
+        self.refresh_sidebar_versions()
 
     def _reset_custom_version_icon(self, ver_id: str):
         dest_icon = GAME_DIR / "versions" / ver_id / "icon.png"
@@ -3514,44 +5297,20 @@ class LauncherWindow(QMainWindow):
                 dest_icon.unlink()
             except Exception:
                 pass
-        self._update_active_version_icon()
         self._refresh_installed_versions_manager()
-
-    def _rebuild_version_combo(self):
-        saved = self.config.get("version", "1.20.4")
-        self.version_combo.blockSignals(True)
-        self.version_combo.clear()
-
-        target_index = 0
-        for idx, ver in enumerate(self.all_versions_cache):
-            display = self._get_version_display_name(ver)
-            label = f"{display}   ✓ встановлено" if ver in self.installed_versions else display
-            self.version_combo.addItem(label, userData=ver)
-            if ver == saved:
-                target_index = idx
-
-        self.version_combo.setCurrentIndex(target_index)
-        self.version_combo.blockSignals(False)
-        self._update_active_version_icon()
-
-    def _on_version_combo_changed(self, index: int):
-        ver = self.version_combo.itemData(index)
-        if ver:
-            self.config["version"] = ver
-            save_config(self.config)
-            self._update_active_version_icon()
-            self._refresh_installed_versions_manager()
-            self._refresh_servers_list()
-            self._sync_installed_mods_ver_combo(preferred_ver=ver)
-            if self._catalog_mode == "mod":
-                self._apply_active_pack_filters_to_catalog()
-                self._search_modrinth_catalog()
+        self.refresh_sidebar_versions()
 
     def _on_versions_loaded(self, versions: list, installed: set):
         self.installed_versions = installed
-        self.all_versions_cache = versions
-        self._rebuild_version_combo()
+        self.available_mc_versions = [
+            ver for ver in versions if re.fullmatch(r"1\.\d+(?:\.\d+)?", ver)
+        ]
+        self._update_workspace_version_title()
+        self._sync_sidebar_version_selection()
         self._refresh_installed_versions_manager()
+        self.refresh_sidebar_versions()
+        if self.stack.currentIndex() == 5:
+            self.refresh_version_workspace()
         self._refresh_servers_list()
         self._sync_installed_mods_ver_combo()
 
@@ -3572,14 +5331,7 @@ class LauncherWindow(QMainWindow):
             self.loader_mc_version_combo.blockSignals(False)
             self._fetch_loader_builds_for_mc(self.loader_mc_version_combo.currentText())
 
-    def _get_selected_version(self) -> str:
-        data = self.version_combo.currentData()
-        if data:
-            return data
-        return self.version_combo.currentText().split()[0]
-
     def _save_current_settings(self):
-        self.config["version"] = self._get_selected_version()
         self.config["ram_gb"] = self.ram_slider.value()
         save_config(self.config)
 
@@ -3587,8 +5339,14 @@ class LauncherWindow(QMainWindow):
 
     def _set_game_running_state(self, running: bool):
         self._is_game_running = running
-        self.version_combo.setEnabled(not running)
-        self.snapshots_cb.setEnabled(not running)
+        can_manage_versions = not running and not (
+            self.loader_worker is not None and self.loader_worker.isRunning()
+        )
+        self.sidebar_add_version_btn.setEnabled(can_manage_versions)
+        for ver_id, button in self._sidebar_version_buttons.items():
+            button.setEnabled(
+                not running or ver_id == self.config.get("version", "")
+            )
 
         if running:
             self.play_btn.setObjectName("StopBtn")
@@ -3627,12 +5385,21 @@ class LauncherWindow(QMainWindow):
                 self.launch_worker.request_stop()
             return
 
+        ver_id = self.config.get("version", "").strip()
+        if not ver_id:
+            StyledDialog.show_message(
+                self,
+                "Оберіть версію",
+                "Спочатку виберіть або встановіть версію гри на бічній панелі.",
+                "info",
+            )
+            return
+
         self._save_current_settings()
         self._set_game_running_state(True)
         self.progress_bar.setValue(0)
         self.percent_label.setText("0%")
 
-        ver_id = self.config["version"]
         display_ver = self._get_version_display_name(ver_id)
         self._show_engine_splash(display_ver)
 
@@ -3832,8 +5599,13 @@ class LauncherWindow(QMainWindow):
             self._restore_from_tray()
 
     def _hide_to_tray_on_launch(self):
+        self._was_maximized_before_game = None
         if not self.config.get("hide_to_tray_on_launch", True):
             return
+
+        self._was_maximized_before_game = (
+            self._is_maximized or self.isMaximized()
+        )
         if self.tray_icon is not None and self.tray_icon.isVisible():
             self.hide()
             self.tray_icon.showMessage(
@@ -3846,9 +5618,29 @@ class LauncherWindow(QMainWindow):
             self.showMinimized()
 
     def _restore_from_tray(self):
-        self.showNormal()
+        was_maximized = self._was_maximized_before_game
+        if was_maximized is None:
+            was_maximized = self._is_maximized or self.isMaximized()
+
+        self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        self._set_maximized_state(bool(was_maximized))
+        self._was_maximized_before_game = None
         self.raise_()
         self.activateWindow()
+        self.root_frame.updateGeometry()
+        self.updateGeometry()
+        QTimer.singleShot(100, self._finish_launcher_restore)
+
+    def _finish_launcher_restore(self):
+        if self._is_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.root_frame.updateGeometry()
+        self.updateGeometry()
+        self.update()
 
     def _quit_from_tray(self):
         if self.tray_icon is not None:

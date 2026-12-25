@@ -347,7 +347,7 @@ class LoaderVersionsFetchWorker(QThread):
             return []
 
     @staticmethod
-    def _fetch_forge_versions(mc_ver: str) -> list[str]:
+    def _fetch_forge_versions(mc_ver: str, allow_fallback: bool = True) -> list[str]:
         found = []
         try:
             xml_url = "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml"
@@ -364,7 +364,7 @@ class LoaderVersionsFetchWorker(QThread):
         except Exception:
             pass
 
-        if not found:
+        if not found and allow_fallback:
             try:
                 rec = minecraft_launcher_lib.forge.find_forge_version(mc_ver)
                 if rec:
@@ -373,6 +373,49 @@ class LoaderVersionsFetchWorker(QThread):
                 pass
 
         return found
+
+
+class LoaderVersionOptionsWorker(QThread):
+    """Fetches available builds for one loader and Minecraft version."""
+
+    versions_loaded = pyqtSignal(str, str, list, str)
+
+    def __init__(self, loader_type: str, mc_version: str, parent=None):
+        super().__init__(parent)
+        self.loader_type = loader_type.lower()
+        self.mc_version = mc_version.strip()
+
+    def run(self):
+        try:
+            if self.loader_type == "fabric":
+                versions = LoaderVersionsFetchWorker._fetch_fabric_loaders(self.mc_version)
+            elif self.loader_type == "forge":
+                versions = LoaderVersionsFetchWorker._fetch_forge_versions(
+                    self.mc_version,
+                    allow_fallback=False,
+                )
+            elif self.loader_type == "quilt":
+                url = f"https://meta.quiltmc.org/v3/versions/loader/{self.mc_version}"
+                request = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "MinecraftLauncher/1.0"},
+                )
+                with urllib.request.urlopen(request, timeout=8) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+                versions = [
+                    str(item["loader"]["version"])
+                    for item in data
+                    if item.get("loader", {}).get("version")
+                ]
+            else:
+                raise ValueError(f"Непідтримуваний модлоадер: {self.loader_type}")
+
+            error = "" if versions else "Сумісні версії модлоадера не знайдено."
+        except Exception as exc:
+            versions = []
+            error = f"Не вдалося завантажити список версій: {exc}"
+
+        self.versions_loaded.emit(self.loader_type, self.mc_version, versions, error)
 
 
 class ModLoaderInstallWorker(QThread):
@@ -414,7 +457,22 @@ class ModLoaderInstallWorker(QThread):
                 v["id"] for v in minecraft_launcher_lib.utils.get_installed_versions(str(GAME_DIR))
             }
 
-            if self.loader_type == "fabric":
+            if self.loader_type == "vanilla":
+                self.status_changed.emit(f"Встановлення Minecraft {self.mc_version}...")
+                minecraft_launcher_lib.install.install_minecraft_version(
+                    self.mc_version,
+                    str(GAME_DIR),
+                    callback=callback,
+                )
+                self._create_isolated_instance_folders(self.mc_version)
+                self.install_finished.emit(
+                    True,
+                    f"Minecraft {self.mc_version} встановлено.",
+                    self.mc_version,
+                )
+                return
+
+            elif self.loader_type == "fabric":
                 clean_loader = self.loader_version.replace("(стабільна)", "").strip()
                 if clean_loader and clean_loader != "Автоматично (остання)":
                     self.status_changed.emit(
@@ -447,6 +505,19 @@ class ModLoaderInstallWorker(QThread):
                     forge_ver, str(GAME_DIR), callback=callback
                 )
 
+            elif self.loader_type == "quilt":
+                quilt_version = self.loader_version or None
+                version_text = f" {self.loader_version}" if self.loader_version else ""
+                self.status_changed.emit(
+                    f"Встановлення Quilt{version_text} для {self.mc_version}..."
+                )
+                minecraft_launcher_lib.quilt.install_quilt(
+                    self.mc_version,
+                    str(GAME_DIR),
+                    loader_version=quilt_version,
+                    callback=callback,
+                )
+
             elif self.loader_type == "optifine":
                 installed_id = self._install_optifine_via_fabric(callback)
                 self._create_isolated_instance_folders(installed_id)
@@ -454,6 +525,13 @@ class ModLoaderInstallWorker(QThread):
                     True,
                     f"OptiFine (OptiFabric) для {self.mc_version} встановлено в окрему збірку!",
                     installed_id,
+                )
+                return
+            else:
+                self.install_finished.emit(
+                    False,
+                    f"Непідтримуване ядро: {self.loader_type}.",
+                    "",
                 )
                 return
 

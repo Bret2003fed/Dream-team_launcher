@@ -14,7 +14,7 @@ def get_mods_dir(version_id: str) -> Path:
 
 
 def _extract_jar_metadata(jar_path: Path) -> dict:
-    """Зчитує назву, версію, опис та іконку мода з fabric.mod.json, mods.toml або mcmod.info."""
+    """Зчитує метадані й іконку мода з маніфесту JAR."""
     meta = {
         "name": jar_path.name.replace(".jar.disabled", "").replace(".jar", ""),
         "mod_version": "",
@@ -44,6 +44,29 @@ def _extract_jar_metadata(jar_path: Path) -> dict:
                     icon_internal_path = icon_val.lstrip("/")
                 elif isinstance(icon_val, dict) and icon_val:
                     best_key = sorted(icon_val.keys(), key=lambda k: int(k) if str(k).isdigit() else 0)[-1]
+                    icon_internal_path = str(icon_val[best_key]).lstrip("/")
+
+            elif "quilt.mod.json" in names:
+                data = json.loads(zf.read("quilt.mod.json").decode("utf-8", errors="replace"))
+                loader_data = data.get("quilt_loader", {})
+                metadata = loader_data.get("metadata", {})
+                meta["loader"] = "QUILT"
+                if metadata.get("name"):
+                    meta["name"] = str(metadata["name"]).strip()
+                if loader_data.get("version"):
+                    meta["mod_version"] = str(loader_data["version"]).strip()
+                if metadata.get("description"):
+                    meta["description"] = (
+                        str(metadata["description"]).strip().replace("\n", " ")
+                    )
+                icon_val = metadata.get("icon")
+                if isinstance(icon_val, str):
+                    icon_internal_path = icon_val.lstrip("/")
+                elif isinstance(icon_val, dict) and icon_val:
+                    best_key = sorted(
+                        icon_val.keys(),
+                        key=lambda key: int(key) if str(key).isdigit() else 0,
+                    )[-1]
                     icon_internal_path = str(icon_val[best_key]).lstrip("/")
 
             # 2. Modern Forge / NeoForge (META-INF/mods.toml або neoforge.mods.toml)

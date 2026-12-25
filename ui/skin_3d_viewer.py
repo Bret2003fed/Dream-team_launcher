@@ -98,6 +98,10 @@ class Skin3DViewer(QWidget):
         self._is_slim = self._detect_slim_arms(self._skin)
         self.update()
 
+    def set_slim(self, slim: bool):
+        self._is_slim = bool(slim)
+        self.update()
+
     def _sanitize_overlay_transparency(self):
         """Очищає суцільну заливку другого шару, якщо скін збережений без прозорості."""
         if self._skin.width() < 64 or self._skin.height() < 64:
